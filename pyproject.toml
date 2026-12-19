@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "claudiply"
+version = "0.1.0"
+description = "Multiply your Claude Code CLI & Desktop profiles and move, clone, sync, or reattach sessions across accounts."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["claude", "claude-code", "claude-desktop", "remote-control", "cli", "tui", "profiles", "sessions"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/nyblnet/claudiply"
+Repository = "https://github.com/nyblnet/claudiply"
+Issues = "https://github.com/nyblnet/claudiply/issues"
+
+[project.scripts]
+claudiply = "claudiply.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/claudiply"]

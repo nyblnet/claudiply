@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+dist/
+build/
+*.egg-info/
+.venv/
+.DS_Store
+
+# Local / personal files (never commit or ship)
+.env
+.env.*
+local/
+working/
+*.local
+*.local.*

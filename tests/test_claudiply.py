@@ -1,0 +1,610 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CLI_PATH = REPO_ROOT / "src" / "claudiply" / "cli.py"
+README_PATH = REPO_ROOT / "README.md"
+
+
+class ClaudiplyTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="claudiply-test-")))
+        self.desk_root = self.tmp / "Library" / "Application Support"
+        self.bin_dir = self.tmp / "bin"
+        self.bin_dir.mkdir(parents=True)
+        # Put a dummy `claude` binary on a clean PATH so doctor doesn't depend on host PATH
+        self.fake_claude = self.bin_dir / "claude"
+        self.fake_claude.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.fake_claude.chmod(0o755)
+        self.env = {
+            **os.environ,
+            "HOME": str(self.tmp),
+            "PATH": f"{self.bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "NO_COLOR": "1",
+        }
+        self.env.pop("XDG_CONFIG_HOME", None)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_cli(self, *args: str, check: bool = True, desk_root: bool = True) -> subprocess.CompletedProcess:
+        cmd = ["python3", str(CLI_PATH)]
+        if desk_root:
+            cmd.extend(["--desk-root", str(self.desk_root)])
+        cmd.extend(args)
+        proc = subprocess.run(cmd, env=self.env, text=True, capture_output=True)
+        if check and proc.returncode != 0:
+            raise AssertionError(
+                f"Command {cmd} failed with {proc.returncode}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        return proc
+
+    def _seed_base_cli(self, name: str = "default") -> Path:
+        cdir = self.tmp / (".claude" if name == "default" else f".claude-{name}")
+        (cdir / "projects").mkdir(parents=True, exist_ok=True)
+        (cdir / "plugins").mkdir(parents=True, exist_ok=True)
+        (cdir / "skills").mkdir(parents=True, exist_ok=True)
+        (cdir / "settings.json").write_text('{"theme":"dark"}\n', encoding="utf-8")
+        (cdir / "history.jsonl").write_text('{"display":"hi"}\n', encoding="utf-8")
+        return cdir
+
+    def _seed_desk_profile(
+        self,
+        name: str,
+        acc: str,
+        org: str,
+        email: str,
+        cli_dir: Path,
+        write_launcher: bool = True,
+        with_env: bool = True,
+    ) -> Tuple_Desk:
+        desk_name = "Claude" if name == "default" else f"Claude-{name.capitalize()}"
+        dd = self.desk_root / desk_name
+        sdir = dd / "claude-code-sessions" / acc / org
+        sdir.mkdir(parents=True, exist_ok=True)
+        (dd / "config.json").write_text(json.dumps({"lastKnownAccountUuid": acc}), encoding="utf-8")
+
+        cj = (self.tmp / ".claude.json") if name == "default" else (cli_dir / ".claude.json")
+        cj.parent.mkdir(parents=True, exist_ok=True)
+        cj.write_text(
+            json.dumps({"oauthAccount": {"accountUuid": acc, "organizationUuid": org, "emailAddress": email}}),
+            encoding="utf-8",
+        )
+
+        if write_launcher and name != "default":
+            launcher = self.bin_dir / f"claude-desk-{name}"
+            if with_env:
+                launcher.write_text(
+                    f'#!/bin/zsh\nopen -n -a "Claude" --env "CLAUDE_CONFIG_DIR={cli_dir}" --args "--user-data-dir={dd}"\n',
+                    encoding="utf-8",
+                )
+            else:
+                launcher.write_text(
+                    f'#!/bin/zsh\nopen -n -a "Claude" --args "--user-data-dir={dd}"\n',
+                    encoding="utf-8",
+                )
+            launcher.chmod(0o755)
+        return Tuple_Desk(dd, sdir)
+
+    def test_version_and_no_personal_strings_in_help_or_source(self) -> None:
+        for flag in ("--version", "-V"):
+            res = self.run_cli(flag, desk_root=False)
+            self.assertEqual(res.stdout.strip(), "claudiply 0.1.0")
+
+        texts = [
+            CLI_PATH.read_text(encoding="utf-8"),
+            README_PATH.read_text(encoding="utf-8"),
+            Path(__file__).read_text(encoding="utf-8"),
+            self.run_cli("--help", desk_root=False).stdout,
+        ]
+        for sub in ("new-profile", "remove-profile", "profiles", "list", "show", "move", "copy", "sync", "unshare", "bridge", "doctor"):
+            texts.append(self.run_cli(sub, "--help", desk_root=False).stdout)
+        for bsub in ("list", "rewrite", "reattach"):
+            texts.append(self.run_cli("bridge", bsub, "--help", desk_root=False).stdout)
+
+        # Generic hygiene checks (always run, safe to publish)
+        abs_home_re = re.compile(r"(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+)")
+        email_re = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+        for text in texts:
+            m_path = abs_home_re.search(text)
+            self.assertIsNone(m_path, f"Found hardcoded home path: {m_path.group(0) if m_path else ''}")
+            for m_email in email_re.finditer(text):
+                domain = m_email.group(1).lower()
+                self.assertEqual(domain, "example.com", f"Found non-example email domain: {domain}")
+
+        # Optional private denylist (gitignored local/forbidden-terms.txt or env var)
+        extra_patterns = []
+        env_re = os.environ.get("CLAUDIPLY_FORBIDDEN_REGEX", "").strip()
+        if env_re:
+            extra_patterns.append(re.compile(env_re, re.IGNORECASE))
+        local_terms_file = REPO_ROOT / "local" / "forbidden-terms.txt"
+        if local_terms_file.is_file():
+            terms = [
+                line.strip()
+                for line in local_terms_file.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.lstrip().startswith("#")
+            ]
+            if terms:
+                joined = "|".join(re.escape(t) for t in terms)
+                extra_patterns.append(re.compile(rf"\b({joined})\b", re.IGNORECASE))
+
+        for pat in extra_patterns:
+            for text in texts:
+                m = pat.search(text)
+                self.assertIsNone(m, f"Found forbidden local term: {m.group(0) if m else ''}")
+
+    def test_profiles_lists_desktop_and_cli_only_profiles(self) -> None:
+        base_cli = self._seed_base_cli("default")
+        personal_cli = self._seed_base_cli("personal")
+        cli_only = self.tmp / ".claude-cli2"
+        cli_only.mkdir()
+        os.symlink(personal_cli / "projects", cli_only / "projects")
+        os.symlink(personal_cli / "settings.json", cli_only / "settings.json")
+
+        self._seed_desk_profile(
+            "default",
+            "11111111-1111-1111-1111-111111111111",
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "work@example.com",
+            base_cli,
+        )
+        self._seed_desk_profile(
+            "personal",
+            "22222222-2222-2222-2222-222222222222",
+            "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            "me@example.com",
+            personal_cli,
+        )
+
+        human = self.run_cli("profiles").stdout
+        self.assertIn("CLI + Desktop", human)
+        self.assertIn("CLI only", human)
+        self.assertIn("cli2", human)
+        self.assertIn("personal", human)
+
+        data = json.loads(self.run_cli("profiles", "--json").stdout)
+        by_name = {d["name"]: d for d in data}
+        self.assertTrue(by_name["default"]["hasDesktop"])
+        self.assertFalse(by_name["cli2"]["hasDesktop"])
+        self.assertTrue(by_name["cli2"]["hasCli"])
+
+    def test_new_profile_and_dry_run_before_or_after_subcommand(self) -> None:
+        base_cli = self._seed_base_cli("default")
+        work_cli = self.tmp / ".claude-work"
+        work_cli.mkdir()
+        for item in ("CLAUDE.md", "history.jsonl", "plugins", "projects", "settings.json", "skills"):
+            os.symlink(base_cli / item, work_cli / item)
+        self._seed_desk_profile(
+            "work",
+            "11111111-1111-1111-1111-111111111111",
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "work@example.com",
+            work_cli,
+        )
+        (self.desk_root / "Claude-Work" / "claude_desktop_config.json").write_text(
+            json.dumps({"preferences": {"sidebarMode": "code"}}), encoding="utf-8"
+        )
+
+        # --dry-run BEFORE subcommand must NOT mutate anything
+        pre = self.run_cli("--dry-run", "new-profile", "work2", "work", "--os", "macos")
+        self.assertIn("[dry-run]", pre.stdout)
+        self.assertFalse((self.tmp / ".claude-work2").exists())
+
+        # --dry-run AFTER subcommand
+        post = self.run_cli("new-profile", "work2", "work", "--os", "macos", "--dry-run")
+        self.assertIn("[dry-run]", post.stdout)
+        self.assertFalse((self.tmp / ".claude-work2").exists())
+
+        # Create for real (unrolls symlinks to ~/.claude)
+        self.run_cli("new-profile", "work2", "work", "--os", "macos", "--yes")
+        w2_cli = self.tmp / ".claude-work2"
+        self.assertTrue((w2_cli / "projects").is_symlink())
+        self.assertEqual(os.readlink(w2_cli / "projects"), str(base_cli / "projects"))
+        self.assertTrue((self.desk_root / "Claude-Work2" / "claude_desktop_config.json").is_file())
+        self.assertTrue((self.bin_dir / "claude-work2").is_file())
+        self.assertTrue((self.bin_dir / "claude-desk-work2").is_file())
+        # CLI launcher stays isolated on ~/.claude-work2; Desktop launcher uses real base ~/.claude
+        self.assertIn("CLAUDE_CONFIG_DIR=~/.claude-work2", (self.bin_dir / "claude-work2").read_text(encoding="utf-8"))
+        self.assertIn('CLAUDE_CONFIG_DIR=$HOME/.claude"', (self.bin_dir / "claude-desk-work2").read_text(encoding="utf-8"))
+
+        # Standalone + Desktop launcher uses its own real ~/.claude-<name>
+        self.run_cli("new-profile", "solo_desk", "--standalone", "--desk", "--os", "macos", "--yes")
+        self.assertIn(
+            'CLAUDE_CONFIG_DIR=$HOME/.claude-solo_desk"',
+            (self.bin_dir / "claude-desk-solo_desk").read_text(encoding="utf-8"),
+        )
+
+        # Standalone + Linux + Windows launcher checks
+        # Note: setUp created ~/bin for fake `claude`, so default_bin_dir('linux') picks ~/bin
+        # unless ~/.local/bin already exists (test --bin-dir explicitly as well).
+        self.run_cli("new-profile", "solo", "--standalone", "--cli-only", "--os", "linux", "--yes")
+        self.assertTrue((self.tmp / ".claude-solo").is_dir())
+        self.assertEqual(list((self.tmp / ".claude-solo").iterdir()), [])
+        self.assertTrue((self.bin_dir / "claude-solo").is_file())
+
+        (self.tmp / ".local" / "bin").mkdir(parents=True)
+        self.run_cli("new-profile", "solo2", "--standalone", "--cli-only", "--os", "linux", "--yes")
+        self.assertTrue((self.tmp / ".local" / "bin" / "claude-solo2").is_file())
+
+        win_dry = self.run_cli("new-profile", "win1", "work", "--os", "windows", "--desk", "--dry-run")
+        self.assertIn("claude-win1.cmd", win_dry.stdout)
+        self.assertIn("claude-desk-win1.cmd", win_dry.stdout)
+
+    def test_remove_profile_safely_preserves_base_and_refuses_default(self) -> None:
+        base_cli = self._seed_base_cli("default")
+        (base_cli / "projects" / "keep.txt").write_text("precious", encoding="utf-8")
+        self.run_cli("new-profile", "temp1", "default", "--os", "macos", "--yes")
+
+        # Refuses removing default
+        bad = self.run_cli("remove-profile", "default", "--yes", check=False)
+        self.assertNotEqual(bad.returncode, 0)
+
+        # Dry-run before subcommand leaves temp1 intact
+        self.run_cli("--dry-run", "remove-profile", "temp1", "--os", "macos")
+        self.assertTrue((self.tmp / ".claude-temp1").exists())
+
+        # --keep-data removes launchers only
+        self.run_cli("remove-profile", "temp1", "--keep-data", "--os", "macos", "--yes")
+        self.assertFalse((self.bin_dir / "claude-temp1").exists())
+        self.assertFalse((self.bin_dir / "claude-desk-temp1").exists())
+        self.assertTrue((self.tmp / ".claude-temp1").exists())
+
+        # Full removal unlinks symlinks without touching base ~/.claude/projects/keep.txt
+        self.run_cli("remove-profile", "temp1", "--os", "macos", "--yes")
+        self.assertFalse((self.tmp / ".claude-temp1").exists())
+        self.assertFalse((self.desk_root / "Claude-Temp1").exists())
+        self.assertEqual((base_cli / "projects" / "keep.txt").read_text(encoding="utf-8"), "precious")
+
+    def test_move_copy_and_sync_workflows(self) -> None:
+        work_proj = self._seed_base_cli("default") / "projects"
+        (work_proj / "-tmp-repo").mkdir(parents=True)
+        work_cli = self.tmp / ".claude-work"
+        work2_cli = self.tmp / ".claude-work2"
+        for cdir in (work_cli, work2_cli):
+            cdir.mkdir()
+            os.symlink(work_proj, cdir / "projects")
+        pers_cli = self._seed_base_cli("personal")
+
+        acc_w, org_w = "11111111-1111-1111-1111-111111111111", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        acc_w2 = "22222222-2222-2222-2222-222222222222"
+        acc_p, org_p = "33333333-3333-3333-3333-333333333333", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+
+        w_desk = self._seed_desk_profile("work", acc_w, org_w, "w@example.com", work_cli)
+        w2_desk = self._seed_desk_profile("work2", acc_w2, org_w, "w2@example.com", work2_cli)
+        p_desk = self._seed_desk_profile("personal", acc_p, org_p, "p@example.com", pers_cli)
+
+        sid = "local_aaaaaaaa-1111-2222-3333-444444444444"
+        cli_sid = "cccccccc-1111-2222-3333-444444444444"
+        notes_dir = w_desk.desk_dir / "side-session-notes" / sid
+        notes_dir.mkdir(parents=True)
+        (notes_dir / "note.md").write_text("notes", encoding="utf-8")
+        (w_desk.desk_dir / "git-worktrees.json").write_text(
+            json.dumps({"schemaVersion": 2, "worktrees": {"wt-1": {"name": "wt-1", "leasedBy": sid}}}),
+            encoding="utf-8",
+        )
+        (w2_desk.sdir / f"deleted_{sid[6:]}").write_text("", encoding="utf-8")
+        (w_desk.sdir / f"{sid}.json").write_text(
+            json.dumps({
+                "sessionId": sid,
+                "cliSessionId": cli_sid,
+                "lastAssistantCliSessionId": cli_sid,
+                "title": "Auth Refactor",
+                "cwd": "/tmp/repo",
+                "originCwd": "/tmp/repo",
+                "lastActivityAt": 1000,
+                "completedTurns": 2,
+                "bridgeSessionIds": ["b1"],
+                "remoteMcpServersConfig": [{"name": "Slack"}],
+                "startedFromEnvironmentId": "env_work",
+                "sessionPermissionUpdates": [{"directories": [str(notes_dir)]}],
+            }),
+            encoding="utf-8",
+        )
+        jsonl = work_proj / "-tmp-repo" / f"{cli_sid}.jsonl"
+        jsonl.write_text(json.dumps({"type": "user", "sessionId": cli_sid}) + "\n", encoding="utf-8")
+        sub = work_proj / "-tmp-repo" / cli_sid / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "a1.jsonl").write_text(json.dumps({"type": "user", "sessionId": cli_sid}) + "\n", encoding="utf-8")
+
+        # Move same-family (work -> work2)
+        self.run_cli("--dry-run", "move", "aaaaaaaa", "work2")
+        self.assertTrue((w_desk.sdir / f"{sid}.json").exists())
+        self.run_cli("move", "aaaaaaaa", "work2", "--yes")
+        self.assertFalse((w_desk.sdir / f"{sid}.json").exists())
+        self.assertTrue((w2_desk.sdir / f"{sid}.json").exists())
+        self.assertFalse((w2_desk.sdir / f"deleted_{sid[6:]}").exists())
+        w2_meta = json.loads((w2_desk.sdir / f"{sid}.json").read_text(encoding="utf-8"))
+        self.assertNotIn("bridgeSessionIds", w2_meta)
+        self.assertEqual(w2_meta.get("startedFromEnvironmentId"), "env_work")
+        self.assertTrue(jsonl.exists())
+
+        # Move cross-family (work2 -> personal)
+        self.run_cli("move", "Auth Refactor", "personal", "--yes")
+        self.assertFalse(jsonl.exists())
+        self.assertTrue((pers_cli / "projects" / "-tmp-repo" / f"{cli_sid}.jsonl").exists())
+        p_meta = json.loads((p_desk.sdir / f"{sid}.json").read_text(encoding="utf-8"))
+        self.assertNotIn("startedFromEnvironmentId", p_meta)
+
+        # Copy (personal -> work) generates fresh UUIDs and rewrites JSONL sessionId
+        self.run_cli("copy", "Auth Refactor", "work", "--yes")
+        copied = list(w_desk.sdir.glob("local_*.json"))
+        self.assertEqual(len(copied), 1)
+        c_meta = json.loads(copied[0].read_text(encoding="utf-8"))
+        self.assertNotEqual(c_meta["sessionId"], sid)
+        self.assertNotEqual(c_meta["cliSessionId"], cli_sid)
+        c_jsonl = work_proj / "-tmp-repo" / f"{c_meta['cliSessionId']}.jsonl"
+        self.assertEqual(json.loads(c_jsonl.read_text(encoding="utf-8").strip())["sessionId"], c_meta["cliSessionId"])
+
+        # Sync (work <-> work2) converts legacy symlink & syncs two-way without ping-pong
+        shutil.rmtree(w2_desk.sdir)
+        os.symlink(w_desk.sdir, w2_desk.sdir)
+        r1 = self.run_cli("sync", "work", "work2", "--yes")
+        self.assertFalse(w2_desk.sdir.is_symlink())
+        self.assertTrue(w2_desk.sdir.is_dir())
+        r2 = self.run_cli("sync", "work", "work2", "--yes")
+        self.assertIn("work -> work2: 0, work2 -> work: 0", r2.stdout)
+
+    def test_doctor_detects_symlink_trap_missing_env_and_broken_cli_links(self) -> None:
+        base_cli = self._seed_base_cli("default")
+        work_cli = self.tmp / ".claude-work"
+        work2_cli = self.tmp / ".claude-work2"
+        for cdir in (work_cli, work2_cli):
+            cdir.mkdir()
+            for item in ("plugins", "projects", "settings.json", "skills", "history.jsonl"):
+                os.symlink(base_cli / item, cdir / item)
+            # Optional CLAUDE.md symlink to nonexistent base CLAUDE.md should NOT trigger an error
+            os.symlink(base_cli / "CLAUDE.md", cdir / "CLAUDE.md")
+
+        acc_w, org = "11111111-1111-1111-1111-111111111111", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        acc_w2 = "22222222-2222-2222-2222-222222222222"
+        w_desk = self._seed_desk_profile("work", acc_w, org, "w@example.com", work_cli, with_env=True)
+        w2_desk = self._seed_desk_profile("work2", acc_w2, org, "w2@example.com", work2_cli, with_env=False)
+
+        # Test Desktop launcher pointing CLAUDE_CONFIG_DIR at symlinked projects -> error
+        (self.bin_dir / "claude-desk-work").write_text(
+            f'#!/bin/zsh\nopen -n -a "Claude" --env "CLAUDE_CONFIG_DIR={work_cli}" --args "--user-data-dir={w_desk.desk_dir}"\n',
+            encoding="utf-8",
+        )
+        doc_sym = self.run_cli("doctor", "--json", check=False)
+        self.assertEqual(doc_sym.returncode, 1)
+        checks_sym = {r["check"]: r for r in json.loads(doc_sym.stdout)}
+        self.assertEqual(checks_sym["desk-launcher-symlink-projects"]["level"], "error")
+        self.assertIn(str(base_cli.name), checks_sym["desk-launcher-symlink-projects"]["fix"] or "")
+
+        # Pointing Desktop launcher at real base_cli clears desk-launcher-symlink-projects
+        (self.bin_dir / "claude-desk-work").write_text(
+            f'#!/bin/zsh\nopen -n -a "Claude" --env "CLAUDE_CONFIG_DIR={base_cli}" --args "--user-data-dir={w_desk.desk_dir}"\n',
+            encoding="utf-8",
+        )
+
+        # Clean state (except work2 launcher missing CLAUDE_CONFIG_DIR -> warn)
+        doc1 = self.run_cli("doctor", "--json")
+        checks1 = {r["check"]: r for r in json.loads(doc1.stdout)}
+        self.assertEqual(checks1["desk-launcher-env"]["level"], "warn")
+        self.assertEqual(checks1["cli-links"]["level"], "ok")
+        self.assertNotIn("broken-cli-link", checks1)
+        self.assertNotIn("desk-launcher-symlink-projects", checks1)
+
+        # Introduce symlinked Desktop session dir (ENOTDIR trap) + broken skills link
+        shutil.rmtree(w2_desk.sdir)
+        os.symlink(w_desk.sdir, w2_desk.sdir)
+        (work2_cli / "skills").unlink()
+        os.symlink(self.tmp / "does-not-exist", work2_cli / "skills")
+
+        doc2 = self.run_cli("doctor", "--json", check=False)
+        self.assertEqual(doc2.returncode, 1)
+        checks2 = {r["check"]: r for r in json.loads(doc2.stdout)}
+        self.assertEqual(checks2["desk-sessions-link"]["level"], "error")
+        self.assertEqual(checks2["broken-cli-link"]["level"], "error")
+
+    def test_bridge_list_rewrite_and_reattach(self) -> None:
+        base_cli = self._seed_base_cli("default")
+        work_cli = self.tmp / ".claude-work"
+        work_cli.mkdir()
+        os.symlink(base_cli / "projects", work_cli / "projects")
+        personal_cli = self._seed_base_cli("personal")
+
+        acc_w, org_w = "11111111-1111-1111-1111-111111111111", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        acc_p, org_p = "22222222-2222-2222-2222-222222222222", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        (self.tmp / ".claude.json").write_text(
+            json.dumps({
+                "remoteControlMachineId": "44444444-4444-4444-4444-444444444444",
+                "oauthAccount": {"accountUuid": acc_w, "organizationUuid": org_w, "emailAddress": "work@example.com"},
+            }),
+            encoding="utf-8",
+        )
+        (work_cli / ".claude.json").write_text(
+            json.dumps({
+                "remoteControlMachineId": "55555555-5555-5555-5555-555555555555",
+                "oauthAccount": {"accountUuid": acc_w, "organizationUuid": org_w, "emailAddress": "work@example.com"},
+            }),
+            encoding="utf-8",
+        )
+        (personal_cli / ".claude.json").write_text(
+            json.dumps({
+                "remoteControlMachineId": "66666666-6666-6666-6666-666666666666",
+                "oauthAccount": {"accountUuid": acc_p, "organizationUuid": org_p, "emailAddress": "me@example.com"},
+            }),
+            encoding="utf-8",
+        )
+
+        # Create real repo checkout + sibling bridge worktree checkout
+        repo_dir = self.tmp / "repos" / "webapp"
+        wt_dir = repo_dir / ".claude" / "worktrees" / "bridge-cse_01ABCDEF"
+        wt_dir.mkdir(parents=True)
+        slug_base = "-" + str(repo_dir).strip("/").replace("/", "-")
+        slug_wt = f"{slug_base}--claude-worktrees-bridge-cse-01ABCDEF"
+
+        bp_main = base_cli / "projects" / slug_base / "bridge-pointer.json"
+        bp_wt = base_cli / "projects" / slug_wt / "bridge-pointer.json"
+        bp_main.parent.mkdir(parents=True)
+        bp_wt.parent.mkdir(parents=True)
+
+        orig_main = {
+            "sessionId": "session_01OLDMAIN",
+            "environmentId": "env_01OLD",
+            "source": "standalone",
+            "pid": 999999,
+            "procStart": "Tue Dec  8 22:20:05 2020",
+            "dir": str(repo_dir),
+            "machineId": "55555555-5555-5555-5555-555555555555",
+            "accountUuid": acc_w,
+            "organizationUuid": org_w,
+        }
+        orig_wt = {
+            "sessionId": "session_01WT",
+            "environmentId": "env_01OLD",
+            "source": "standalone",
+            "pid": 999998,
+            "procStart": "Tue Dec  8 22:20:05 2020",
+        }
+        bp_main.write_text(json.dumps(orig_main), encoding="utf-8")
+        bp_wt.write_text(json.dumps(orig_wt), encoding="utf-8")
+
+        # 1. bridge list deduplicates shared projects/ and reconstructs worktree CWD
+        lst = json.loads(self.run_cli("bridge", "list", "--json").stdout)
+        self.assertEqual(len(lst), 2)
+        by_sid = {r["sessionId"]: r for r in lst}
+        self.assertEqual(by_sid["session_01OLDMAIN"]["primaryProfile"], "work")
+        self.assertEqual(set(by_sid["session_01OLDMAIN"]["cliProfiles"]), {"default", "work"})
+        self.assertTrue(by_sid["session_01OLDMAIN"]["staleForContinue"])
+        self.assertEqual(by_sid["session_01WT"]["cwd"], str(wt_dir))
+        self.assertTrue(by_sid["session_01WT"]["isWorktree"])
+
+        # 2. bridge rewrite --dry-run does not modify file or create backup
+        dry = self.run_cli(
+            "--dry-run", "bridge", "rewrite", "webapp",
+            "--session-id", "session_01NEWMAIN", "--env-id", "env_01NEW",
+        )
+        self.assertIn("[dry-run]", dry.stdout)
+        self.assertIn("Shared", dry.stdout)
+        self.assertEqual(json.loads(bp_main.read_text(encoding="utf-8"))["sessionId"], "session_01OLDMAIN")
+        self.assertEqual(list(bp_main.parent.glob("bridge-pointer.json.bak-*")), [])
+
+        # 3. bridge rewrite updates fields, creates .bak, clears stale pid/procStart
+        self.run_cli(
+            "bridge", "rewrite", "webapp",
+            "--profile", "default",
+            "--session-id", "session_01NEWMAIN",
+            "--env-id", "env_01NEW",
+            "--update-account",
+            "--yes",
+        )
+        baks = list(bp_main.parent.glob("bridge-pointer.json.bak-*"))
+        self.assertEqual(len(baks), 1)
+        new_main = json.loads(bp_main.read_text(encoding="utf-8"))
+        self.assertEqual(new_main["sessionId"], "session_01NEWMAIN")
+        self.assertEqual(new_main["environmentId"], "env_01NEW")
+        self.assertNotIn("pid", new_main)
+        self.assertNotIn("procStart", new_main)
+        self.assertEqual(new_main["machineId"], "44444444-4444-4444-4444-444444444444")
+        self.assertEqual(new_main["accountUuid"], acc_w)
+
+        # Worktree rewrite keeps minimal schema intact
+        self.run_cli("bridge", "rewrite", "session_01WT", "--env-id", "env_01NEW", "--yes")
+        new_wt = json.loads(bp_wt.read_text(encoding="utf-8"))
+        self.assertEqual(new_wt["environmentId"], "env_01NEW")
+        self.assertNotIn("accountUuid", new_wt)
+
+        # 4. bridge reattach --dry-run --include-worktrees emits both shell commands
+        rea = self.run_cli("bridge", "reattach", "webapp", "--include-worktrees", "--dry-run")
+        self.assertIn("claude remote-control --session-id session_01NEWMAIN", rea.stdout)
+        self.assertIn("claude remote-control --session-id session_01WT", rea.stdout)
+        self.assertIn(str(wt_dir), rea.stdout)
+
+        # 5. Account mismatch warning when overriding to a different account profile
+        mis = self.run_cli("bridge", "reattach", "session_01NEWMAIN", "--profile", "personal", "--dry-run")
+        self.assertIn("accountUuid mismatch", mis.stdout)
+
+        # 6. --mode continue warns on >4h old pointer
+        cont = self.run_cli("bridge", "reattach", "session_01WT", "--mode", "continue", "--dry-run")
+        self.assertIn("claude remote-control --continue", cont.stdout)
+        self.assertIn(">4h old", cont.stdout)
+
+    def test_bridge_interactive_tui(self) -> None:
+        import pty
+        import select
+
+        base_cli = self._seed_base_cli("default")
+        repo_dir = self.tmp / "repos" / "app"
+        repo_dir.mkdir(parents=True)
+        slug = "-" + str(repo_dir).strip("/").replace("/", "-")
+        bp = base_cli / "projects" / slug / "bridge-pointer.json"
+        bp.parent.mkdir(parents=True)
+        bp.write_text(
+            json.dumps({
+                "sessionId": "session_01INITIAL",
+                "environmentId": "env_01INITIAL",
+                "source": "standalone",
+                "pid": 999997,
+                "procStart": "Tue Dec  8 22:20:05 2020",
+                "dir": str(repo_dir),
+            }),
+            encoding="utf-8",
+        )
+
+        # Drive `claudiply bridge`: 1 (rewrite) -> 1 (pick item) -> new sid -> new env -> Enter dir -> y (confirm) -> q (quit)
+        scripted = [
+            "1\n",
+            "1\n",
+            "session_01TUINEW\n",
+            "env_01TUINEW\n",
+            "\n",
+            "y\n",
+            "q\n",
+        ]
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            ["python3", str(CLI_PATH), "--desk-root", str(self.desk_root), "bridge"],
+            stdin=slave, stdout=slave, stderr=slave, env=self.env, close_fds=True,
+        )
+        os.close(slave)
+        out = b""
+        buf = b""
+        idx = 0
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            r, _, _ = select.select([master], [], [], 0.08)
+            if r:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+                buf += chunk
+                if idx < len(scripted) and (b"]: " in buf or b"Choose: " in buf):
+                    time.sleep(0.03)
+                    os.write(master, scripted[idx].encode())
+                    idx += 1
+                    buf = b""
+            elif proc.poll() is not None:
+                break
+        os.close(master)
+        rc = proc.wait(timeout=5)
+        text = out.decode("utf-8", errors="replace")
+        self.assertEqual(rc, 0, f"Interactive bridge failed:\n{text}")
+        self.assertIn("Remote Control actions", text)
+        updated = json.loads(bp.read_text(encoding="utf-8"))
+        self.assertEqual(updated["sessionId"], "session_01TUINEW")
+        self.assertEqual(updated["environmentId"], "env_01TUINEW")
+        self.assertNotIn("pid", updated)
+        self.assertEqual(len(list(bp.parent.glob("bridge-pointer.json.bak-*"))), 1)
+
+
+class Tuple_Desk:
+    def __init__(self, desk_dir: Path, sdir: Path) -> None:
+        self.desk_dir = desk_dir
+        self.sdir = sdir
+
+
+if __name__ == "__main__":
+    unittest.main()
