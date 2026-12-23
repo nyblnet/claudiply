@@ -1,0 +1,1435 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>claudiply — Session Workbench</title>
+<style>
+:root {
+  --bg: #0e1116;
+  --bg-2: #151a22;
+  --bg-3: #1c2330;
+  --card: #181f2a;
+  --card-hover: #1f2837;
+  --border: #2a3444;
+  --border-hi: #3f506b;
+  --text: #e7edf5;
+  --muted: #8b9bb0;
+  --accent: #e88b5a;
+  --accent-soft: rgba(232, 139, 90, 0.16);
+  --cyan: #56c2d6;
+  --cyan-soft: rgba(86, 194, 214, 0.15);
+  --green: #4cc38a;
+  --green-soft: rgba(76, 195, 138, 0.15);
+  --purple: #a78bfa;
+  --purple-soft: rgba(167, 139, 250, 0.16);
+  --amber: #f0b44c;
+  --amber-soft: rgba(240, 180, 76, 0.16);
+  --red: #f16a6a;
+  --red-soft: rgba(241, 106, 106, 0.16);
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+}
+[data-theme="light"] {
+  --bg: #f4f6f9;
+  --bg-2: #ffffff;
+  --bg-3: #eef1f6;
+  --card: #ffffff;
+  --card-hover: #f8fafd;
+  --border: #d7dfe9;
+  --border-hi: #9eb0c7;
+  --text: #18202c;
+  --muted: #5d6d82;
+  --accent: #c9622e;
+  --accent-soft: rgba(201, 98, 46, 0.12);
+  --cyan: #0e7d94;
+  --cyan-soft: rgba(14, 125, 148, 0.12);
+  --green: #1e8755;
+  --green-soft: rgba(30, 135, 85, 0.12);
+  --purple: #6f4ce0;
+  --purple-soft: rgba(111, 76, 224, 0.12);
+  --amber: #b4750c;
+  --amber-soft: rgba(180, 117, 12, 0.14);
+  --red: #c93b3b;
+  --red-soft: rgba(201, 59, 59, 0.12);
+  --shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; overflow: hidden; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; background: var(--bg-3); border: 1px solid var(--border); border-radius: 7px; padding: 5px 10px; transition: background .12s, border-color .12s; }
+button:hover { background: var(--card-hover); border-color: var(--border-hi); }
+button.primary { background: var(--accent); color: #fff; border-color: transparent; font-weight: 600; }
+button.primary:hover { filter: brightness(1.08); }
+button.danger { background: var(--red-soft); color: var(--red); border-color: rgba(241,106,106,.35); }
+button.ghost { background: transparent; border-color: transparent; }
+button.ghost:hover { background: var(--bg-3); }
+input[type="text"], input[type="search"], select {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 5px 9px; outline: none;
+}
+input:focus, select:focus { border-color: var(--cyan); }
+
+/* Layout */
+.app { display: flex; flex-direction: column; height: 100vh; }
+.topbar {
+  display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+  background: var(--bg-2); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+}
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; letter-spacing: -0.02em; }
+.brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+.ver { font-size: 11px; color: var(--muted); font-family: var(--mono); font-weight: 500; }
+
+.seg { display: inline-flex; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+.seg button { border: none; background: transparent; padding: 4px 10px; border-radius: 6px; font-weight: 500; color: var(--muted); }
+.seg button.active { background: var(--bg-3); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.2); }
+
+.search-wrap { position: relative; flex: 1; min-width: 170px; max-width: 300px; }
+.search-wrap input { width: 100%; padding-left: 26px; }
+.search-wrap::before { content: "/"; position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: var(--muted); font-family: var(--mono); font-size: 11px; }
+
+.toggle-chip {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted);
+  padding: 4px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); user-select: none; cursor: pointer;
+}
+.toggle-chip input { margin: 0; accent-color: var(--accent); }
+.toggle-chip.on { color: var(--text); border-color: var(--border-hi); background: var(--bg-3); }
+
+.spacer { flex: 1; }
+.doc-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; }
+.doc-pill.ok { color: var(--green); border-color: rgba(76,195,138,.35); background: var(--green-soft); }
+.doc-pill.warn { color: var(--amber); border-color: rgba(240,180,76,.4); background: var(--amber-soft); }
+.doc-pill.err { color: var(--red); border-color: rgba(241,106,106,.4); background: var(--red-soft); }
+
+/* Repo drop strip */
+.repo-strip {
+  display: flex; align-items: center; gap: 6px; padding: 6px 14px;
+  background: var(--bg-2); border-bottom: 1px solid var(--border); overflow-x: auto; white-space: nowrap;
+}
+.repo-strip-lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin-right: 4px; }
+.repo-pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px;
+  border: 1px dashed var(--border); background: var(--bg); color: var(--muted); font-size: 12px; cursor: pointer;
+  transition: border-color .12s, background .12s, transform .12s;
+}
+.repo-pill:hover { border-color: var(--cyan); color: var(--text); }
+.repo-pill.active-filter { border-style: solid; border-color: var(--cyan); background: var(--cyan-soft); color: var(--text); }
+.repo-pill.drag-over { border-style: solid; border-color: var(--accent); background: var(--accent-soft); color: var(--text); transform: scale(1.04); }
+.repo-pill .cnt { font-family: var(--mono); font-size: 11px; opacity: .75; }
+
+/* Main area */
+.main { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+.workspace { flex: 1; min-width: 0; overflow: hidden; display: flex; flex-direction: column; position: relative; }
+
+/* Board view */
+.board {
+  display: flex; gap: 12px; padding: 12px 14px; overflow-x: auto; overflow-y: hidden; flex: 1; align-items: stretch;
+}
+.lane {
+  flex: 0 0 355px; display: flex; flex-direction: column; background: var(--bg-2);
+  border: 1px solid var(--border); border-radius: 12px; min-height: 0; transition: border-color .15s, box-shadow .15s;
+}
+.lane.drag-over { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.lane-hdr {
+  padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px;
+}
+.lane-title { font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 6px; }
+.lane-sub { font-size: 11px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lane-body { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+.lane-drop-hint {
+  border: 1px dashed var(--border); border-radius: 8px; padding: 7px; text-align: center;
+  font-size: 11px; color: var(--muted); margin: 4px 8px 8px;
+}
+
+.repo-group { background: var(--bg); border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+.repo-group.drag-over { border-color: var(--cyan); box-shadow: 0 0 0 2px var(--cyan-soft); }
+.repo-group-hdr {
+  display: flex; align-items: center; gap: 6px; padding: 6px 9px; cursor: pointer;
+  background: var(--bg-3); font-weight: 600; font-size: 12px; user-select: none;
+}
+.repo-group-hdr:hover { background: var(--card-hover); }
+.repo-group-body { padding: 4px 6px 6px; display: flex; flex-direction: column; gap: 3px; }
+
+/* Tree nodes inside Board */
+.node-row {
+  position: relative; display: flex; align-items: flex-start; gap: 6px; padding: 6px 8px;
+  background: var(--card); border: 1px solid var(--border); border-radius: 8px; cursor: pointer;
+  transition: background .1s, border-color .1s, transform .1s;
+}
+.node-row:hover { background: var(--card-hover); border-color: var(--border-hi); }
+.node-row.selected { border-color: var(--cyan); background: var(--cyan-soft); }
+.node-row.focused { box-shadow: 0 0 0 1.5px var(--accent); border-color: var(--accent); }
+.node-row.dragging { opacity: 0.45; }
+.node-row.drop-reparent { border-color: var(--purple); box-shadow: 0 0 0 2px var(--purple-soft); }
+.node-row.archived { opacity: 0.6; }
+.tree-indent { display: flex; flex-direction: column; gap: 3px; margin-left: 14px; padding-left: 8px; border-left: 1.5px solid var(--border); }
+
+.fold-btn {
+  width: 18px; height: 18px; padding: 0; border: none; background: transparent; color: var(--muted);
+  font-size: 11px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; margin-top: 1px;
+}
+.fold-btn:hover { color: var(--text); background: var(--bg-3); }
+.node-main { flex: 1; min-width: 0; }
+.node-title { font-weight: 500; line-height: 1.28; word-break: break-word; }
+.node-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 4px; font-size: 11px; color: var(--muted); }
+
+/* Badges */
+.badge {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 5px;
+  font-size: 10px; font-weight: 600; letter-spacing: 0.01em; font-family: var(--mono);
+  background: var(--bg-3); color: var(--muted); border: 1px solid var(--border);
+}
+.badge.cyan { background: var(--cyan-soft); color: var(--cyan); border-color: transparent; }
+.badge.green { background: var(--green-soft); color: var(--green); border-color: transparent; }
+.badge.purple { background: var(--purple-soft); color: var(--purple); border-color: transparent; }
+.badge.amber { background: var(--amber-soft); color: var(--amber); border-color: transparent; }
+.badge.red { background: var(--red-soft); color: var(--red); border-color: transparent; }
+.badge.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+/* Graph view */
+.graph-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; background: radial-gradient(circle at 20px 20px, var(--border) 1px, transparent 1px) 0 0 / 24px 24px; }
+.graph-toolbar {
+  display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+  background: var(--bg-2); border-bottom: 1px solid var(--border); z-index: 2; flex-wrap: wrap;
+}
+.graph-svg { flex: 1; width: 100%; height: 100%; cursor: grab; user-select: none; }
+.graph-svg:active { cursor: grabbing; }
+.g-edge { fill: none; stroke-width: 1.8; opacity: 0.72; }
+.g-edge.spawned { stroke: var(--cyan); }
+.g-edge.fork { stroke: var(--purple); stroke-dasharray: 5 4; }
+.g-edge.chain { stroke: var(--muted); stroke-dasharray: 2 3; }
+.g-edge.peer { stroke: var(--amber); stroke-dasharray: 3 4; opacity: 0.55; }
+.g-edge.hi { stroke-width: 2.8; opacity: 1; }
+.g-node { cursor: pointer; }
+.g-node rect { fill: var(--card); stroke: var(--border); stroke-width: 1.5; rx: 9; transition: stroke .12s; }
+.g-node:hover rect { stroke: var(--border-hi); fill: var(--card-hover); }
+.g-node.focused rect { stroke: var(--accent); stroke-width: 2.4; }
+.g-node.in-subtree rect { stroke: var(--cyan); stroke-width: 2; }
+.g-node.orphan rect { stroke: var(--amber); stroke-dasharray: 4 3; }
+.g-node.dimmed { opacity: 0.28; }
+.g-title { fill: var(--text); font-size: 12px; font-weight: 600; font-family: var(--sans); }
+.g-sub { fill: var(--muted); font-size: 10.5px; font-family: var(--mono); }
+.g-pill-txt { fill: var(--cyan); font-size: 10px; font-weight: 600; font-family: var(--mono); }
+
+/* Remote Control view */
+.rc-view { flex: 1; overflow-y: auto; padding: 14px; display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 12px; align-content: start; }
+.rc-card { background: var(--bg-2); border: 1px solid var(--border); border-radius: 11px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.rc-card.broken { border-color: rgba(241,106,106,.5); }
+.rc-card.live { border-color: rgba(76,195,138,.45); }
+.code-box {
+  font-family: var(--mono); font-size: 11px; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 7px; padding: 7px 9px; overflow-x: auto; white-space: pre; color: var(--cyan);
+}
+
+/* Inspector Drawer */
+.inspector {
+  width: 340px; flex-shrink: 0; background: var(--bg-2); border-left: 1px solid var(--border);
+  display: flex; flex-direction: column; min-height: 0;
+}
+.insp-hdr { padding: 11px 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.insp-body { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; }
+.insp-sec { display: flex; flex-direction: column; gap: 5px; }
+.insp-sec h4 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.kv { display: grid; grid-template-columns: 82px 1fr; gap: 4px 8px; font-size: 12px; }
+.kv .k { color: var(--muted); }
+.kv .v { word-break: break-word; font-family: var(--mono); font-size: 11.5px; }
+.kv .v.sans { font-family: var(--sans); font-size: 12px; }
+.link-item {
+  display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 7px;
+  background: var(--bg); border: 1px solid var(--border); cursor: pointer; font-size: 12px;
+}
+.link-item:hover { border-color: var(--cyan); }
+.act-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.act-grid button.full { grid-column: 1 / -1; }
+
+/* Batch bar */
+.batch-bar {
+  position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+  background: var(--bg-2); border: 1px solid var(--accent); border-radius: 12px;
+  box-shadow: var(--shadow); z-index: 10;
+}
+
+/* Modal */
+.modal-bg {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.58); backdrop-filter: blur(2px);
+  display: flex; align-items: center; justify-content: center; z-index: 100; padding: 16px;
+}
+.modal {
+  background: var(--bg-2); border: 1px solid var(--border-hi); border-radius: 13px;
+  width: 100%; max-width: 580px; max-height: 86vh; display: flex; flex-direction: column; box-shadow: var(--shadow);
+}
+.modal-hdr { padding: 13px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; font-weight: 700; font-size: 14px; }
+.modal-body { padding: 14px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.modal-ftr { padding: 11px 16px; border-top: 1px solid var(--border); display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.plan-list { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; max-height: 220px; overflow-y: auto; font-family: var(--mono); font-size: 11.5px; display: flex; flex-direction: column; gap: 4px; }
+.warn-box { background: var(--amber-soft); border: 1px solid rgba(240,180,76,.45); color: var(--amber); border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+.err-box { background: var(--red-soft); border: 1px solid rgba(241,106,106,.45); color: var(--red); border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+.form-row { display: flex; flex-direction: column; gap: 4px; }
+.form-row label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+
+/* Toast */
+.toast {
+  position: fixed; right: 16px; bottom: 16px; background: var(--bg-3); border: 1px solid var(--green);
+  color: var(--text); padding: 9px 14px; border-radius: 9px; box-shadow: var(--shadow); z-index: 200; font-size: 12.5px;
+}
+.toast.err { border-color: var(--red); }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>claudiply</span>
+      <span class="ver" id="verLabel"></span>
+    </div>
+
+    <div class="seg" role="tablist">
+      <button id="tabBoard" class="active" onclick="setView('board')">Board + Trees</button>
+      <button id="tabGraph" onclick="setView('graph')">Interactive Graph</button>
+      <button id="tabRc" onclick="setView('rc')">Remote Control <span id="rcBadge"></span></button>
+    </div>
+
+    <div class="search-wrap">
+      <input id="searchInput" type="search" placeholder="Filter title, repo, ID..." oninput="onSearch(this.value)">
+    </div>
+
+    <div class="seg" title="Drag behavior between lanes (hold Alt while dragging to flip)">
+      <button id="dragMoveBtn" class="active" onclick="setDragMode('move')">Drag: Move</button>
+      <button id="dragCopyBtn" onclick="setDragMode('copy')">Drag: Copy</button>
+    </div>
+
+    <label class="toggle-chip on" id="chipChildren" title="Dragging or acting on a parent automatically includes its descendant subtree">
+      <input type="checkbox" id="chkChildren" checked onchange="toggleWithChildren(this.checked)">
+      Include children
+    </label>
+
+    <label class="toggle-chip" id="chipArchived">
+      <input type="checkbox" id="chkArchived" onchange="toggleArchived(this.checked)">
+      Archived
+    </label>
+
+    <div class="spacer"></div>
+
+    <button id="btnSync" onclick="openSyncModal()">Sync</button>
+    <button id="btnDoctor" class="doc-pill ok" onclick="openDoctorModal()">Doctor</button>
+    <button onclick="loadState()" title="Refresh from disk">↻</button>
+    <button onclick="toggleTheme()" title="Toggle light/dark theme">◐</button>
+    <button class="ghost" onclick="shutdownServer()" title="Stop local claudiply ui server">Stop</button>
+  </header>
+
+  <div class="repo-strip" id="repoStrip"></div>
+
+  <div class="main">
+    <div class="workspace">
+      <div id="viewBoard" class="board"></div>
+
+      <div id="viewGraph" class="graph-wrap hidden">
+        <div class="graph-toolbar">
+          <label style="color:var(--muted);font-size:12px;">Profile:</label>
+          <select id="graphProfileSel" onchange="renderGraph()"></select>
+          <label class="toggle-chip" id="chipPeers">
+            <input type="checkbox" id="chkPeers" onchange="renderGraph()">
+            Show peer links
+          </label>
+          <button onclick="zoomGraph(1.2)">+</button>
+          <button onclick="zoomGraph(0.83)">−</button>
+          <button onclick="fitGraph()">Fit</button>
+          <div class="spacer"></div>
+          <span class="badge cyan">solid = spawnedFrom</span>
+          <span class="badge purple">dashed = fork</span>
+          <span class="badge amber">dotted = peer</span>
+        </div>
+        <svg id="graphSvg" class="graph-svg"></svg>
+      </div>
+
+      <div id="viewRc" class="rc-view hidden"></div>
+
+      <div id="batchBar" class="batch-bar hidden"></div>
+    </div>
+
+    <aside class="inspector" id="inspector">
+      <div class="insp-hdr">
+        <strong id="inspTitle">Inspector</strong>
+        <span class="badge" id="inspKind">Select a session</span>
+      </div>
+      <div class="insp-body" id="inspBody">
+        <div style="color:var(--muted);line-height:1.5;">
+          Click any Desktop session, CLI session, or Remote Control pointer to inspect its metadata, parent–child tree, peers, and actions.<br><br>
+          <strong>Drag &amp; Drop tips:</strong><br>
+          • Drop onto another <b>Profile column</b> to Move / Copy / Import CLI.<br>
+          • Drop onto a <b>Repo pill</b> above (or repo header) to Relocate CWD.<br>
+          • Drop onto another <b>Session card</b> in the same profile to Reparent it.
+        </div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<div id="modalRoot" class="modal-bg hidden" onclick="if(event.target===this) closeModal()"></div>
+<div id="toast" class="toast hidden"></div>
+
+<script>
+const TOKEN = "__CLAUDIPLY_TOKEN__";
+let STATE = null;
+let VIEW = "board";
+let DRAG_MODE = "move";
+let WITH_CHILDREN = true;
+let SHOW_ARCHIVED = false;
+let ONLY_UNLINKED_CLI = false;
+let SEARCH = "";
+let REPO_FILTER = "";
+let COLLAPSED = new Set();
+let SELECTED = new Map(); // key -> {kind, profile, id}
+let FOCUSED = null;       // {kind, profile, id}
+let DRAG_DATA = null;
+
+// Graph pan/zoom
+let G_TX = 30, G_TY = 30, G_SCALE = 1, G_PANNING = false, G_PAN_START = null;
+
+async function apiGet(path) {
+  const r = await fetch(path, { headers: { "X-Claudiply-Token": TOKEN } });
+  const data = await r.json();
+  if (!data.ok) throw new Error(data.error || "Request failed");
+  return data;
+}
+async function apiPost(path, body) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Claudiply-Token": TOKEN },
+    body: JSON.stringify(body || {}),
+  });
+  return await r.json();
+}
+
+function toast(msg, isErr = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = "toast" + (isErr ? " err" : "");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.add("hidden"), 3400);
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function jsArg(v) {
+  return esc(JSON.stringify(v));
+}
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme") || "dark";
+  document.documentElement.setAttribute("data-theme", cur === "dark" ? "light" : "dark");
+}
+function setDragMode(m) {
+  DRAG_MODE = m;
+  document.getElementById("dragMoveBtn").classList.toggle("active", m === "move");
+  document.getElementById("dragCopyBtn").classList.toggle("active", m === "copy");
+}
+function toggleWithChildren(v) {
+  WITH_CHILDREN = v;
+  document.getElementById("chipChildren").classList.toggle("on", v);
+}
+function toggleArchived(v) {
+  SHOW_ARCHIVED = v;
+  document.getElementById("chipArchived").classList.toggle("on", v);
+  loadState();
+}
+function onSearch(v) {
+  SEARCH = v.trim().toLowerCase();
+  renderAll();
+}
+function setView(v) {
+  VIEW = v;
+  ["board","graph","rc"].forEach(k => {
+    document.getElementById("tab" + k[0].toUpperCase() + k.slice(1)).classList.toggle("active", k === v);
+    document.getElementById("view" + k[0].toUpperCase() + k.slice(1)).classList.toggle("hidden", k !== v);
+  });
+  if (v === "graph") renderGraph();
+  if (v === "rc") renderRc();
+}
+
+async function loadState() {
+  try {
+    STATE = await apiGet("/api/state?archived=" + (SHOW_ARCHIVED ? "1" : "0"));
+    document.getElementById("verLabel").textContent = "v" + STATE.version;
+    // Doctor badge
+    const docBtn = document.getElementById("btnDoctor");
+    const { errors, warnings } = STATE.doctor;
+    docBtn.className = "doc-pill " + (errors ? "err" : warnings ? "warn" : "ok");
+    docBtn.textContent = errors ? `Doctor (${errors}E)` : warnings ? `Doctor (${warnings}W)` : "Doctor OK";
+
+    const rcBroken = STATE.bridges.filter(b => b.issues && b.issues.length).length;
+    document.getElementById("rcBadge").textContent = rcBroken ? `(${rcBroken}!)` : STATE.bridges.length ? `(${STATE.bridges.length})` : "";
+
+    // Graph profile selector
+    const gSel = document.getElementById("graphProfileSel");
+    const prev = gSel.value;
+    const deskNames = Object.keys(STATE.desktopTrees);
+    gSel.innerHTML = deskNames.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+    if (prev && deskNames.includes(prev)) gSel.value = prev;
+
+    // Prune stale selections
+    const validKeys = new Set();
+    for (const [p, t] of Object.entries(STATE.desktopTrees)) {
+      for (const n of t.nodes) validKeys.add(`desk:${p}:${n.sessionId}`);
+    }
+    for (const c of STATE.cliSessions) validKeys.add(`cli:${c.profile}:${c.cliSessionId}`);
+    for (const k of Array.from(SELECTED.keys())) if (!validKeys.has(k)) SELECTED.delete(k);
+
+    renderAll();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function renderAll() {
+  if (!STATE) return;
+  renderRepoStrip();
+  renderBoard();
+  if (VIEW === "graph") renderGraph();
+  if (VIEW === "rc") renderRc();
+  renderInspector();
+  renderBatchBar();
+}
+
+function getTreeMap(profile) {
+  const t = STATE.desktopTrees[profile];
+  const byId = new Map();
+  if (t) for (const n of t.nodes) byId.set(n.sessionId, n);
+  return { tree: t, byId };
+}
+
+function collectSubtreeIds(profile, rootId) {
+  const { byId } = getTreeMap(profile);
+  const out = [];
+  const seen = new Set();
+  function walk(id) {
+    if (seen.has(id) || !byId.has(id)) return;
+    seen.add(id);
+    out.push(id);
+    for (const cid of byId.get(id).children || []) walk(cid);
+  }
+  walk(rootId);
+  return out;
+}
+
+function matchesFilter(item) {
+  if (REPO_FILTER && item.cwd !== REPO_FILTER && item.repo !== REPO_FILTER) return false;
+  if (!SEARCH) return true;
+  const hay = [item.title, item.repo, item.cwd, item.sessionId, item.cliSessionId, item.shortId].join(" ").toLowerCase();
+  return hay.includes(SEARCH);
+}
+
+/* ---------- Repo Strip (Filter + Drag-to-Relocate Drop Targets) ---------- */
+function renderRepoStrip() {
+  const strip = document.getElementById("repoStrip");
+  const allPill = `<span class="repo-pill ${!REPO_FILTER ? "active-filter" : ""}" onclick="setRepoFilter('')">All repos</span>`;
+  const pills = STATE.repos.slice(0, 24).map(r => `
+    <span class="repo-pill ${REPO_FILTER === r.cwd ? "active-filter" : ""}"
+      title="Click to filter · Drop a session here to relocate CWD to ${esc(r.cwd)}"
+      onclick="setRepoFilter(${jsArg(r.cwd)})"
+      ondragover="onDragOverRepo(event, this)"
+      ondragleave="this.classList.remove('drag-over')"
+      ondrop="onDropRepo(event, this, ${jsArg(r.cwd)})">
+      📁 ${esc(r.name)} <span class="cnt">${r.count}</span>
+    </span>
+  `).join("");
+  strip.innerHTML = `<span class="repo-strip-lbl">Repos (drop to relocate):</span>` + allPill + pills;
+}
+function setRepoFilter(cwd) {
+  REPO_FILTER = (REPO_FILTER === cwd) ? "" : cwd;
+  renderAll();
+}
+
+/* ---------- View 1: Board + Collapsible Parent-Child Trees ---------- */
+function renderBoard() {
+  const board = document.getElementById("viewBoard");
+  const html = [];
+
+  // Desktop profile lanes
+  for (const p of STATE.profiles.filter(x => x.hasDesktop)) {
+    const { tree, byId } = getTreeMap(p.name);
+    const allNodes = tree ? tree.nodes : [];
+    const keepIds = new Set();
+    if (SEARCH || REPO_FILTER) {
+      for (const n of allNodes) {
+        if (matchesFilter(n)) {
+          keepIds.add(n.sessionId);
+          // Retain ancestors & descendants so trees never break
+          let cur = n;
+          while (cur && cur.parentId && byId.has(cur.parentId)) {
+            if (keepIds.has(cur.parentId)) break;
+            keepIds.add(cur.parentId);
+            cur = byId.get(cur.parentId);
+          }
+          for (const d of collectSubtreeIds(p.name, n.sessionId)) keepIds.add(d);
+        }
+      }
+    } else {
+      for (const n of allNodes) keepIds.add(n.sessionId);
+    }
+
+    // Group roots by repo
+    const byRepo = new Map();
+    for (const rid of (tree ? tree.roots : [])) {
+      if (!keepIds.has(rid)) continue;
+      const rn = byId.get(rid);
+      const rk = rn.cwd || rn.repo || "(no repo)";
+      if (!byRepo.has(rk)) byRepo.set(rk, { name: rn.repo, cwd: rn.cwd, roots: [], latest: 0 });
+      const g = byRepo.get(rk);
+      g.roots.push(rid);
+      g.latest = Math.max(g.latest, rn.lastActivityAt);
+    }
+    const repoGroups = Array.from(byRepo.values()).sort((a, b) => b.latest - a.latest);
+
+    const sharedTxt = p.sharedPeers.length ? `shares projects w/ ${p.sharedPeers.join(", ")}` : "isolated";
+    let bodyHtml = "";
+    const emitted = new Set();
+
+    function renderSubtree(sid) {
+      if (emitted.has(sid) || !keepIds.has(sid) || !byId.has(sid)) return "";
+      emitted.add(sid);
+      const n = byId.get(sid);
+      const kids = (n.children || []).filter(c => keepIds.has(c));
+      const key = `desk:${p.name}:${sid}`;
+      const isFolded = COLLAPSED.has(key) && kids.length > 0;
+      const isSel = SELECTED.has(key);
+      const isFoc = FOCUSED && FOCUSED.kind === "desk" && FOCUSED.profile === p.name && FOCUSED.id === sid;
+      const badges = [];
+      if (n.parentKind) badges.push(`<span class="badge ${n.parentKind==='fork'?'purple':'cyan'}">${esc(n.parentKind)}</span>`);
+      if (n.isOrphan) badges.push(`<span class="badge amber" title="Missing parent ${esc(n.orphanParentId)}">orphan</span>`);
+      if (n.isWorktree) badges.push(`<span class="badge">wt</span>`);
+      if (n.runningPids && n.runningPids.length) badges.push(`<span class="badge green">live</span>`);
+      if (n.peers && n.peers.length) badges.push(`<span class="badge amber">${n.peers.length}p</span>`);
+      if (kids.length) badges.push(`<span class="badge accent">+${kids.length}</span>`);
+      if (n.isArchived) badges.push(`<span class="badge">arch</span>`);
+
+      let rowHtml = `
+        <div class="node-row ${isSel?'selected':''} ${isFoc?'focused':''} ${n.isArchived?'archived':''}"
+          draggable="true"
+          ondragstart="onDragStart(event, 'desk', '${esc(p.name)}', '${esc(sid)}')"
+          ondragend="onDragEnd(event)"
+          ondragover="onDragOverCard(event, this, '${esc(p.name)}', '${esc(sid)}')"
+          ondragleave="this.classList.remove('drop-reparent')"
+          ondrop="onDropCard(event, this, '${esc(p.name)}', '${esc(sid)}')"
+          onclick="focusItem('desk', '${esc(p.name)}', '${esc(sid)}')">
+          <input type="checkbox" ${isSel?'checked':''} onclick="event.stopPropagation(); toggleSelect('desk','${esc(p.name)}','${esc(sid)}')">
+          ${kids.length ? `<button class="fold-btn" onclick="event.stopPropagation(); toggleFold('${esc(key)}')">${isFolded?'▸':'▾'}</button>` : `<span style="width:14px;flex-shrink:0"></span>`}
+          <div class="node-main">
+            <div class="node-title">${esc(n.title)}</div>
+            <div class="node-meta">
+              <span>${esc(n.shortId)}</span>
+              <span>· ${esc(n.age)}</span>
+              ${badges.join("")}
+            </div>
+          </div>
+        </div>
+      `;
+      if (kids.length && !isFolded) {
+        rowHtml += `<div class="tree-indent">${kids.map(renderSubtree).join("")}</div>`;
+      }
+      return rowHtml;
+    }
+
+    for (const rg of repoGroups) {
+      const rKey = `repo:${p.name}:${rg.cwd || rg.name}`;
+      const rFold = COLLAPSED.has(rKey);
+      const cnt = rg.roots.reduce((acc, r) => acc + collectSubtreeIds(p.name, r).filter(x => keepIds.has(x)).length, 0);
+      bodyHtml += `
+        <div class="repo-group"
+          ondragover="onDragOverRepo(event, this)"
+          ondragleave="this.classList.remove('drag-over')"
+          ondrop="onDropRepo(event, this, ${jsArg(rg.cwd)})">
+          <div class="repo-group-hdr" onclick="toggleFold(${jsArg(rKey)})">
+            <span>${rFold ? "▸" : "▾"}</span>
+            <span>📁 ${esc(rg.name)}</span>
+            <span class="spacer"></span>
+            <span class="badge">${cnt}</span>
+          </div>
+          ${rFold ? "" : `<div class="repo-group-body">${rg.roots.map(renderSubtree).join("")}</div>`}
+        </div>
+      `;
+    }
+    if (!bodyHtml) bodyHtml = `<div style="padding:18px;text-align:center;color:var(--muted);">No matching sessions</div>`;
+
+    html.push(`
+      <section class="lane"
+        ondragover="onDragOverLane(event, this)"
+        ondragleave="this.classList.remove('drag-over')"
+        ondrop="onDropLane(event, this, '${esc(p.name)}', 'desktop')">
+        <div class="lane-hdr">
+          <div style="flex:1;min-width:0;">
+            <div class="lane-title">
+              <span>🖥 ${esc(p.name)}</span>
+              <span class="badge cyan">Desktop</span>
+              <span class="badge">${p.activeSessions}</span>
+            </div>
+            <div class="lane-sub">${esc(p.email || "(signed in)")} · ${esc(sharedTxt)}</div>
+          </div>
+        </div>
+        <div class="lane-body">${bodyHtml}</div>
+        <div class="lane-drop-hint">Drop Desktop or CLI session here → ${esc(p.name)} Desktop</div>
+      </section>
+    `);
+  }
+
+  // CLI-only profile lanes
+  for (const cp of STATE.profiles.filter(x => x.isCliOnly)) {
+    const cliItems = STATE.cliSessions.filter(s => s.cliProfiles.includes(cp.name) && matchesFilter(s));
+    const cards = cliItems.map(s => renderCliCard(s, cp.name)).join("") || `<div style="padding:18px;text-align:center;color:var(--muted);">No CLI sessions</div>`;
+    html.push(`
+      <section class="lane"
+        ondragover="onDragOverLane(event, this)"
+        ondragleave="this.classList.remove('drag-over')"
+        ondrop="onDropLane(event, this, '${esc(cp.name)}', 'cli')">
+        <div class="lane-hdr">
+          <div style="flex:1;min-width:0;">
+            <div class="lane-title">
+              <span>⌨️ ${esc(cp.name)}</span>
+              <span class="badge green">CLI only</span>
+              <span class="badge">${cliItems.length}</span>
+            </div>
+            <div class="lane-sub">${esc(cp.email || cp.cliDir)}</div>
+          </div>
+        </div>
+        <div class="lane-body">${cards}</div>
+        <div class="lane-drop-hint">Drop session here → ${esc(cp.name)} CLI</div>
+      </section>
+    `);
+  }
+
+  // Unified Claude Code CLI lane (for importing CLI sessions -> Desktop or moving Desktop -> CLI!)
+  const cliAll = STATE.cliSessions.filter(s => (!ONLY_UNLINKED_CLI || !s.desktopProfiles.length) && matchesFilter(s));
+  const defaultCliProf = (STATE.profiles[0] && STATE.profiles[0].name) || "default";
+  const cliCards = cliAll.slice(0, 120).map(s => renderCliCard(s, s.profile)).join("") || `<div style="padding:18px;text-align:center;color:var(--muted);">No matching CLI transcripts</div>`;
+  html.push(`
+    <section class="lane"
+      ondragover="onDragOverLane(event, this)"
+      ondragleave="this.classList.remove('drag-over')"
+      ondrop="onDropLane(event, this, '${esc(defaultCliProf)}', 'cli')">
+      <div class="lane-hdr">
+        <div style="flex:1;min-width:0;">
+          <div class="lane-title">
+            <span>⌨️ Claude Code CLI</span>
+            <span class="badge green">${cliAll.length}</span>
+          </div>
+          <div class="lane-sub">Drag into a Desktop lane to import · Drop Desktop here for CLI</div>
+        </div>
+        <label class="toggle-chip ${ONLY_UNLINKED_CLI?'on':''}" style="padding:2px 6px;font-size:11px;">
+          <input type="checkbox" ${ONLY_UNLINKED_CLI?'checked':''} onchange="ONLY_UNLINKED_CLI=this.checked; renderBoard()">
+          Unlinked
+        </label>
+      </div>
+      <div class="lane-body">${cliCards}</div>
+    </section>
+  `);
+
+  board.innerHTML = html.join("");
+}
+
+function renderCliCard(s, profName) {
+  const key = `cli:${s.profile}:${s.cliSessionId}`;
+  const isSel = SELECTED.has(key);
+  const isFoc = FOCUSED && FOCUSED.kind === "cli" && FOCUSED.id === s.cliSessionId;
+  const linkBadge = s.desktopProfiles.length
+    ? `<span class="badge">desk:${esc(s.desktopProfiles.join(","))}</span>`
+    : `<span class="badge green">cli-only</span>`;
+  return `
+    <div class="node-row ${isSel?'selected':''} ${isFoc?'focused':''}"
+      draggable="true"
+      ondragstart="onDragStart(event, 'cli', '${esc(profName)}', '${esc(s.cliSessionId)}')"
+      ondragend="onDragEnd(event)"
+      onclick="focusItem('cli', '${esc(s.profile)}', '${esc(s.cliSessionId)}')">
+      <input type="checkbox" ${isSel?'checked':''} onclick="event.stopPropagation(); toggleSelect('cli','${esc(s.profile)}','${esc(s.cliSessionId)}')">
+      <div class="node-main">
+        <div class="node-title">${esc(s.title)}</div>
+        <div class="node-meta">
+          <span>${esc(s.shortId)}</span>
+          <span>· ${esc(s.repo)}</span>
+          <span>· ${esc(s.age)}</span>
+          ${linkBadge}
+          ${s.hasSubagents ? `<span class="badge">sub</span>` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+/* ---------- View 2: Interactive SVG Graph ---------- */
+function renderGraph() {
+  const svg = document.getElementById("graphSvg");
+  const prof = document.getElementById("graphProfileSel").value;
+  const showPeers = document.getElementById("chkPeers").checked;
+  if (!prof || !STATE.desktopTrees[prof]) {
+    svg.innerHTML = `<text x="40" y="60" fill="var(--muted)">No Desktop profile selected.</text>`;
+    return;
+  }
+  const { tree, byId } = getTreeMap(prof);
+  const keep = new Set();
+  for (const n of tree.nodes) {
+    if (matchesFilter(n)) {
+      keep.add(n.sessionId);
+      let cur = n;
+      while (cur && cur.parentId && byId.has(cur.parentId)) {
+        if (keep.has(cur.parentId)) break;
+        keep.add(cur.parentId);
+        cur = byId.get(cur.parentId);
+      }
+      for (const d of collectSubtreeIds(prof, n.sessionId)) keep.add(d);
+    }
+  }
+
+  // Left-to-right tidy forest layout
+  const NW = 235, NH = 56, GX = 64, GY = 18;
+  const pos = new Map(); // sid -> {x, y}
+  const visited = new Set();
+  let curY = 20;
+
+  function layout(sid, depth) {
+    if (visited.has(sid) || !keep.has(sid) || !byId.has(sid)) return null;
+    visited.add(sid);
+    const n = byId.get(sid);
+    const kids = (n.children || []).filter(c => keep.has(c) && !visited.has(c));
+    if (!kids.length) {
+      const y = curY;
+      curY += NH + GY;
+      pos.set(sid, { x: depth * (NW + GX), y });
+      return y;
+    }
+    const ys = [];
+    for (const cid of kids) {
+      const cy = layout(cid, depth + 1);
+      if (cy !== null) ys.push(cy);
+    }
+    const y = ys.length ? (ys[0] + ys[ys.length - 1]) / 2 : (curY += NH + GY) - (NH + GY);
+    pos.set(sid, { x: depth * (NW + GX), y });
+    return y;
+  }
+
+  for (const rid of tree.roots) {
+    if (!keep.has(rid)) continue;
+    layout(rid, 0);
+    curY += 16; // extra breathing room between root families
+  }
+
+  // Highlighted lineage of focused node
+  const hiSet = new Set();
+  if (FOCUSED && FOCUSED.kind === "desk" && FOCUSED.profile === prof && byId.has(FOCUSED.id)) {
+    for (const d of collectSubtreeIds(prof, FOCUSED.id)) hiSet.add(d);
+    let c = byId.get(FOCUSED.id);
+    while (c && c.parentId && byId.has(c.parentId)) {
+      hiSet.add(c.parentId);
+      c = byId.get(c.parentId);
+    }
+  }
+
+  const edges = [];
+  for (const [sid, p2] of pos.entries()) {
+    const n = byId.get(sid);
+    if (n.parentId && pos.has(n.parentId)) {
+      const p1 = pos.get(n.parentId);
+      const x1 = p1.x + NW, y1 = p1.y + NH / 2;
+      const x2 = p2.x, y2 = p2.y + NH / 2;
+      const mx = (x1 + x2) / 2;
+      const cls = n.parentKind === "fork" ? "fork" : (n.parentKind === "chain" ? "chain" : "spawned");
+      const hi = hiSet.has(sid) && hiSet.has(n.parentId) ? " hi" : "";
+      edges.push(`<path class="g-edge ${cls}${hi}" d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" />`);
+    }
+    if (showPeers && n.peers) {
+      for (const pid of n.peers) {
+        if (!pos.has(pid) || pid <= sid) continue;
+        const p1 = p2, pT = pos.get(pid);
+        const x1 = p1.x + NW / 2, y1 = p1.y + NH;
+        const x2 = pT.x + NW / 2, y2 = pT.y;
+        edges.push(`<path class="g-edge peer" d="M ${x1} ${y1} Q ${(x1+x2)/2 + 30} ${(y1+y2)/2}, ${x2} ${y2}" />`);
+      }
+    }
+  }
+
+  const nodesSvg = [];
+  for (const [sid, p] of pos.entries()) {
+    const n = byId.get(sid);
+    const isFoc = FOCUSED && FOCUSED.kind === "desk" && FOCUSED.profile === prof && FOCUSED.id === sid;
+    const cls = [
+      "g-node",
+      isFoc ? "focused" : (hiSet.has(sid) ? "in-subtree" : ""),
+      n.isOrphan ? "orphan" : "",
+      (hiSet.size && !hiSet.has(sid)) ? "dimmed" : "",
+    ].join(" ");
+    const titleT = n.title.length > 29 ? n.title.slice(0, 28) + "…" : n.title;
+    const subT = `${n.shortId} · ${n.repo.slice(0, 14)} · ${n.age}`;
+    const tagT = [n.parentKind, n.isWorktree ? "wt" : "", n.children.length ? `+${n.children.length}` : "", n.isOrphan ? "orphan" : ""].filter(Boolean).join(" ");
+    nodesSvg.push(`
+      <g class="${cls}" transform="translate(${p.x},${p.y})" onclick="focusItem('desk','${esc(prof)}','${esc(sid)}')">
+        <rect width="${NW}" height="${NH}"></rect>
+        <text class="g-title" x="10" y="21">${esc(titleT)}</text>
+        <text class="g-sub" x="10" y="38">${esc(subT)}</text>
+        ${tagT ? `<text class="g-pill-txt" x="10" y="50">${esc(tagT)}</text>` : ""}
+      </g>
+    `);
+  }
+
+  svg.innerHTML = `<g id="graphViewport" transform="translate(${G_TX},${G_TY}) scale(${G_SCALE})">${edges.join("")}${nodesSvg.join("")}</g>`;
+}
+
+function zoomGraph(factor) {
+  G_SCALE = Math.max(0.25, Math.min(2.5, G_SCALE * factor));
+  const vp = document.getElementById("graphViewport");
+  if (vp) vp.setAttribute("transform", `translate(${G_TX},${G_TY}) scale(${G_SCALE})`);
+}
+function fitGraph() {
+  G_TX = 24; G_TY = 24; G_SCALE = 0.92;
+  renderGraph();
+}
+(function initGraphPanZoom() {
+  const svg = document.getElementById("graphSvg");
+  svg.addEventListener("wheel", e => {
+    e.preventDefault();
+    zoomGraph(e.deltaY < 0 ? 1.1 : 0.91);
+  }, { passive: false });
+  svg.addEventListener("mousedown", e => {
+    if (e.target.closest(".g-node")) return;
+    G_PANNING = true;
+    G_PAN_START = { x: e.clientX - G_TX, y: e.clientY - G_TY };
+  });
+  window.addEventListener("mousemove", e => {
+    if (!G_PANNING) return;
+    G_TX = e.clientX - G_PAN_START.x;
+    G_TY = e.clientY - G_PAN_START.y;
+    const vp = document.getElementById("graphViewport");
+    if (vp) vp.setAttribute("transform", `translate(${G_TX},${G_TY}) scale(${G_SCALE})`);
+  });
+  window.addEventListener("mouseup", () => { G_PANNING = false; });
+})();
+
+/* ---------- View 3: Remote Control Servers ---------- */
+function renderRc() {
+  const el = document.getElementById("viewRc");
+  const list = STATE.bridges.filter(b => !SEARCH || [b.repo, b.cwd, b.sessionId, b.slug, b.profile].join(" ").toLowerCase().includes(SEARCH));
+  if (!list.length) {
+    el.innerHTML = `<div style="color:var(--muted);padding:24px;">No Remote Control <code>bridge-pointer.json</code> files found.</div>`;
+    return;
+  }
+  el.innerHTML = list.map(b => {
+    const isBroken = b.issues && b.issues.length > 0;
+    const statusB = b.isLive
+      ? `<span class="badge green">LIVE PID ${esc(b.livePids.join(","))}</span>`
+      : isBroken
+      ? `<span class="badge red">ISSUES: ${esc(b.issues.join(", "))}</span>`
+      : `<span class="badge">DEAD</span>`;
+    return `
+      <div class="rc-card ${b.isLive?'live':(isBroken?'broken':'')}">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong>${esc(b.repo)}</strong>
+          ${statusB}
+          ${b.isWorktree ? `<span class="badge">wt</span>` : ""}
+          ${b.hasBackup ? `<span class="badge cyan">has .bak</span>` : ""}
+        </div>
+        <div class="kv">
+          <span class="k">Profile</span><span class="v">${esc(b.profile)} (${esc(b.cliProfiles.join(", "))})</span>
+          <span class="k">Session ID</span><span class="v">${esc(b.sessionId || "(missing)")}</span>
+          <span class="k">Env ID</span><span class="v">${esc(b.environmentId || "(missing)")}</span>
+          <span class="k">CWD</span><span class="v">${esc(b.shortCwd || "(missing)")}</span>
+          <span class="k">Transcripts</span><span class="v">${b.localTranscripts.length} local .jsonl file(s)</span>
+        </div>
+        ${b.reattachCommand ? `<div class="code-box">${esc(b.reattachCommand)}</div>` : ""}
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;">
+          ${isBroken ? `<button class="primary" onclick="planAndConfirm({action:'bridge-repair', target:${jsArg(b.id)}, updateAccount:true})">Repair / Restore</button>` : ""}
+          <button onclick="openResetBridgeModal(${jsArg(b.id)}, ${jsArg(b.repo)}, ${b.localTranscripts.length})">Reset &amp; Rescue</button>
+          ${b.reattachCommand ? `<button onclick="copyText(${jsArg(b.reattachCommand)})">Copy Command</button>` : ""}
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+/* ---------- Selection, Focus, & Inspector ---------- */
+function toggleFold(key) {
+  if (COLLAPSED.has(key)) COLLAPSED.delete(key); else COLLAPSED.add(key);
+  renderBoard();
+}
+function toggleSelect(kind, profile, id) {
+  const key = `${kind}:${profile}:${id}`;
+  if (SELECTED.has(key)) SELECTED.delete(key); else SELECTED.set(key, { kind, profile, id });
+  renderAll();
+}
+function focusItem(kind, profile, id) {
+  FOCUSED = { kind, profile, id };
+  renderAll();
+}
+function selectSubtree(profile, rootId) {
+  const ids = collectSubtreeIds(profile, rootId);
+  for (const id of ids) SELECTED.set(`desk:${profile}:${id}`, { kind: "desk", profile, id });
+  toast(`Selected ${ids.length} session(s) in subtree`);
+  renderAll();
+}
+
+function renderBatchBar() {
+  const bar = document.getElementById("batchBar");
+  if (!SELECTED.size) { bar.classList.add("hidden"); return; }
+  const items = Array.from(SELECTED.values());
+  const first = items[0];
+  const sameKind = items.every(x => x.kind === first.kind && x.profile === first.profile);
+  bar.classList.remove("hidden");
+  bar.innerHTML = `
+    <strong>${items.length} selected</strong>
+    ${sameKind ? `
+      <button class="primary" onclick="openBatchTransfer('move')">Move</button>
+      <button onclick="openBatchTransfer('copy')">Copy</button>
+      <button onclick="openBatchRelocate()">Relocate CWD</button>
+      ${first.kind === 'cli' ? `<button onclick="openBatchImport()">Import → Desktop</button>` : ""}
+    ` : `<span style="color:var(--muted);font-size:12px;">Select sessions from one profile for batch actions</span>`}
+    <button class="ghost" onclick="SELECTED.clear(); renderAll()">Clear</button>
+  `;
+}
+
+function renderInspector() {
+  const body = document.getElementById("inspBody");
+  const hdrTitle = document.getElementById("inspTitle");
+  const hdrKind = document.getElementById("inspKind");
+  if (!FOCUSED || !STATE) return;
+
+  if (FOCUSED.kind === "desk") {
+    const { byId } = getTreeMap(FOCUSED.profile);
+    const n = byId.get(FOCUSED.id);
+    if (!n) return;
+    hdrTitle.textContent = n.title;
+    hdrKind.textContent = `Desktop · ${FOCUSED.profile}`;
+    hdrKind.className = "badge cyan";
+
+    const subIds = collectSubtreeIds(FOCUSED.profile, n.sessionId);
+    const parNode = n.parentId ? byId.get(n.parentId) : null;
+    const kidsHtml = (n.children || []).map(cid => {
+      const c = byId.get(cid);
+      if (!c) return "";
+      return `<div class="link-item" onclick="focusItem('desk','${esc(FOCUSED.profile)}','${esc(cid)}')">
+        <span class="badge cyan">${esc(c.parentKind || "child")}</span>
+        <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.title)}</span>
+      </div>`;
+    }).join("");
+    const peersHtml = (n.peers || []).map(pid => {
+      const pn = byId.get(pid);
+      return `<div class="link-item" onclick="${pn ? `focusItem('desk','${esc(FOCUSED.profile)}','${esc(pid)}')` : ''}">
+        <span class="badge amber">peer</span>
+        <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(pn ? pn.title : pid)}</span>
+      </div>`;
+    }).join("");
+
+    body.innerHTML = `
+      <div class="insp-sec">
+        <h4>Actions</h4>
+        <div class="act-grid">
+          <button class="primary" onclick="openSingleTransfer('move','desk','${esc(FOCUSED.profile)}','${esc(n.sessionId)}')">Move…</button>
+          <button onclick="openSingleTransfer('copy','desk','${esc(FOCUSED.profile)}','${esc(n.sessionId)}')">Copy / Clone…</button>
+          <button onclick="openRelocateModal('desktop',${jsArg(FOCUSED.profile)},${jsArg([n.sessionId])},${jsArg(n.cwd)})">Relocate CWD…</button>
+          <button onclick="openReparentModal(${jsArg(FOCUSED.profile)},${jsArg(n.sessionId)})">Reparent / Detach</button>
+          ${subIds.length > 1 ? `<button class="full" onclick="selectSubtree('${esc(FOCUSED.profile)}','${esc(n.sessionId)}')">Select Full Subtree (${subIds.length} sessions)</button>` : ""}
+        </div>
+      </div>
+
+      <div class="insp-sec">
+        <h4>Details</h4>
+        <div class="kv">
+          <span class="k">Desktop ID</span><span class="v">${esc(n.sessionId)}</span>
+          <span class="k">CLI ID</span><span class="v">${esc(n.cliSessionId || "(none)")}</span>
+          <span class="k">Repo / CWD</span><span class="v">${esc(n.shortCwd || "-")}</span>
+          <span class="k">Updated</span><span class="v sans">${esc(n.age)} · ${n.completedTurns} turns</span>
+          <span class="k">Model</span><span class="v">${esc(n.model || "-")}</span>
+          <span class="k">Transcript</span><span class="v">${esc(n.transcriptSize || "missing")}${n.hasSubagents ? " + subagents" : ""}</span>
+          ${n.worktreeLeases.length ? `<span class="k">Worktree</span><span class="v">${esc(n.worktreeLeases.join(", "))}</span>` : ""}
+          ${n.runningPids.length ? `<span class="k">Live PID</span><span class="v" style="color:var(--green)">${esc(n.runningPids.join(", "))}</span>` : ""}
+        </div>
+      </div>
+
+      <div class="insp-sec">
+        <h4>Parent &amp; Children</h4>
+        ${parNode ? `
+          <div class="link-item" onclick="focusItem('desk','${esc(FOCUSED.profile)}','${esc(parNode.sessionId)}')">
+            <span class="badge purple">parent · ${esc(n.parentKind)}</span>
+            <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(parNode.title)}</span>
+          </div>
+        ` : n.isOrphan ? `
+          <div class="warn-box">Orphaned parent link: <code>${esc(n.orphanParentId)}</code> is not in this profile. Click <b>Reparent / Detach</b> to fix.</div>
+        ` : `<div style="color:var(--muted);font-size:12px;">Standalone root session</div>`}
+        ${kidsHtml || `<div style="color:var(--muted);font-size:12px;">No child sessions</div>`}
+      </div>
+
+      ${peersHtml ? `<div class="insp-sec"><h4>Peer Messages (${n.peers.length})</h4>${peersHtml}</div>` : ""}
+
+      ${n.resumeCommand ? `
+        <div class="insp-sec">
+          <h4>Resume in Claude Code CLI</h4>
+          <div class="code-box">${esc(n.resumeCommand)}</div>
+          <button onclick="copyText(${jsArg(n.resumeCommand)})">Copy Resume Command</button>
+        </div>
+      ` : ""}
+    `;
+    return;
+  }
+
+  if (FOCUSED.kind === "cli") {
+    const s = STATE.cliSessions.find(x => x.cliSessionId === FOCUSED.id);
+    if (!s) return;
+    hdrTitle.textContent = s.title;
+    hdrKind.textContent = `CLI · ${s.profile}`;
+    hdrKind.className = "badge green";
+
+    body.innerHTML = `
+      <div class="insp-sec">
+        <h4>Actions</h4>
+        <div class="act-grid">
+          <button class="primary full" onclick="openSingleTransfer('move','cli','${esc(s.profile)}','${esc(s.cliSessionId)}','desktop')">Import / Promote → Desktop…</button>
+          <button onclick="openSingleTransfer('move','cli','${esc(s.profile)}','${esc(s.cliSessionId)}','cli')">Move to CLI…</button>
+          <button onclick="openSingleTransfer('copy','cli','${esc(s.profile)}','${esc(s.cliSessionId)}','cli')">Clone CLI…</button>
+          <button class="full" onclick="openRelocateModal('cli',${jsArg(s.profile)},${jsArg([s.cliSessionId])},${jsArg(s.cwd)})">Relocate CWD…</button>
+        </div>
+      </div>
+      <div class="insp-sec">
+        <h4>Details</h4>
+        <div class="kv">
+          <span class="k">CLI ID</span><span class="v">${esc(s.cliSessionId)}</span>
+          <span class="k">Profile(s)</span><span class="v">${esc(s.cliProfiles.join(", "))}</span>
+          <span class="k">Repo / CWD</span><span class="v">${esc(s.shortCwd || "-")}</span>
+          ${s.gitBranch ? `<span class="k">Branch</span><span class="v">${esc(s.gitBranch)}</span>` : ""}
+          <span class="k">Updated</span><span class="v sans">${esc(s.age)}</span>
+          <span class="k">Size</span><span class="v">${esc(s.sizeLabel)}${s.hasSubagents ? " + subagents" : ""}</span>
+          <span class="k">Desktop</span><span class="v">${s.desktopProfiles.length ? esc(s.desktopProfiles.join(", ")) : "Not in Desktop yet"}</span>
+        </div>
+      </div>
+      ${s.resumeCommand ? `
+        <div class="insp-sec">
+          <h4>Resume in Claude Code CLI</h4>
+          <div class="code-box">${esc(s.resumeCommand)}</div>
+          <button onclick="copyText(${jsArg(s.resumeCommand)})">Copy Resume Command</button>
+        </div>
+      ` : ""}
+    `;
+  }
+}
+
+/* ---------- Drag & Drop Handlers ---------- */
+function onDragStart(ev, kind, profile, id) {
+  const key = `${kind}:${profile}:${id}`;
+  let ids = [id];
+  if (SELECTED.has(key)) {
+    ids = Array.from(SELECTED.values()).filter(x => x.kind === kind && x.profile === profile).map(x => x.id);
+  }
+  DRAG_DATA = { kind, profile, ids };
+  ev.dataTransfer.setData("text/plain", JSON.stringify(DRAG_DATA));
+  ev.dataTransfer.effectAllowed = "copyMove";
+  ev.currentTarget.classList.add("dragging");
+}
+function onDragEnd(ev) {
+  ev.currentTarget.classList.remove("dragging");
+  DRAG_DATA = null;
+  document.querySelectorAll(".drag-over,.drop-reparent").forEach(el => el.classList.remove("drag-over","drop-reparent"));
+}
+function onDragOverLane(ev, el) {
+  if (!DRAG_DATA) return;
+  ev.preventDefault();
+  el.classList.add("drag-over");
+}
+function onDragOverRepo(ev, el) {
+  if (!DRAG_DATA) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  el.classList.add("drag-over");
+}
+function onDragOverCard(ev, el, prof, sid) {
+  if (!DRAG_DATA || DRAG_DATA.kind !== "desk" || DRAG_DATA.profile !== prof || DRAG_DATA.ids.length !== 1 || DRAG_DATA.ids[0] === sid) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  el.classList.add("drop-reparent");
+}
+
+function onDropLane(ev, el, dstProfile, dstKind) {
+  ev.preventDefault();
+  el.classList.remove("drag-over");
+  if (!DRAG_DATA) return;
+  const mode = ev.altKey ? (DRAG_MODE === "move" ? "copy" : "move") : DRAG_MODE;
+  const { kind, profile, ids } = DRAG_DATA;
+  if (kind === "desk" && dstKind === "desktop" && profile === dstProfile && mode === "move") return;
+  const payload = {
+    action: "transfer",
+    mode,
+    srcKind: kind === "desk" ? "desktop" : "cli",
+    srcProfile: profile,
+    sessionIds: ids,
+    withChildren: WITH_CHILDREN,
+    dstProfile,
+    dstKind,
+  };
+  if (kind === "cli" && dstKind === "desktop" && mode === "move") payload.importMode = "link";
+  planAndConfirm(payload);
+}
+
+function onDropRepo(ev, el, targetCwd) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  el.classList.remove("drag-over");
+  if (!DRAG_DATA || !targetCwd) return;
+  planAndConfirm({
+    action: "relocate",
+    srcKind: DRAG_DATA.kind === "desk" ? "desktop" : "cli",
+    srcProfile: DRAG_DATA.profile,
+    sessionIds: DRAG_DATA.ids,
+    withChildren: WITH_CHILDREN,
+    newDir: targetCwd,
+  });
+}
+
+function onDropCard(ev, el, dstProf, targetParentId) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  el.classList.remove("drop-reparent");
+  if (!DRAG_DATA || DRAG_DATA.kind !== "desk" || DRAG_DATA.profile !== dstProf || DRAG_DATA.ids.length !== 1) return;
+  const childId = DRAG_DATA.ids[0];
+  if (childId === targetParentId) return;
+  planAndConfirm({ action: "reparent", profile: dstProf, childId, newParentId: targetParentId, kind: "spawned" });
+}
+
+/* ---------- Action Modals & Dry-Run Plan Preview ---------- */
+function openModal(title, bodyHtml, footerHtml) {
+  const root = document.getElementById("modalRoot");
+  root.classList.remove("hidden");
+  root.innerHTML = `
+    <div class="modal" onclick="event.stopPropagation()">
+      <div class="modal-hdr"><span>${esc(title)}</span><button class="ghost" onclick="closeModal()">✕</button></div>
+      <div class="modal-body">${bodyHtml}</div>
+      <div class="modal-ftr">${footerHtml}</div>
+    </div>
+  `;
+}
+function closeModal() { document.getElementById("modalRoot").classList.add("hidden"); }
+
+async function planAndConfirm(payload) {
+  const res = await apiPost("/api/plan", payload);
+  if (!res.ok) {
+    openModal("Action Blocked", `<div class="err-box">${esc(res.error)}</div>`, `<button onclick="closeModal()">Close</button>`);
+    return;
+  }
+  const hasWarnings = res.warnings && res.warnings.length > 0;
+  window._PENDING_PAYLOAD = payload;
+  openModal(
+    "Preview Plan",
+    `
+      <div><strong>${esc(res.summary)}</strong></div>
+      ${hasWarnings ? `<div class="warn-box">${res.warnings.map(w => `• ${esc(w)}`).join("<br>")}</div>` : ""}
+      <div class="plan-list">${(res.details || []).map(d => `<div>${esc(d)}</div>`).join("") || "<div>Ready to apply.</div>"}</div>
+      ${hasWarnings ? `<label class="toggle-chip"><input type="checkbox" id="chkModalForce"> Force override warnings / conflicts</label>` : ""}
+    `,
+    `<button onclick="closeModal()">Cancel</button>
+     <button class="primary" onclick="executePending()">Apply</button>`
+  );
+}
+
+async function executePending() {
+  const payload = Object.assign({}, window._PENDING_PAYLOAD || {});
+  const fEl = document.getElementById("chkModalForce");
+  if (fEl && fEl.checked) payload.force = true;
+  const res = await apiPost("/api/execute", payload);
+  if (!res.ok) {
+    openModal("Execution Failed", `<div class="err-box">${esc(res.error)}</div>`, `<button onclick="closeModal()">Close</button>`);
+    return;
+  }
+  closeModal();
+  SELECTED.clear();
+  toast(res.message || "Done!");
+  await loadState();
+}
+
+function openSingleTransfer(mode, kind, srcProfile, id, preferDstKind = null) {
+  openTransferModal(mode, kind === "desk" ? "desktop" : "cli", srcProfile, [id], preferDstKind);
+}
+function openBatchTransfer(mode) {
+  const items = Array.from(SELECTED.values());
+  if (!items.length) return;
+  openTransferModal(mode, items[0].kind === "desk" ? "desktop" : "cli", items[0].profile, items.map(x => x.id), null);
+}
+function openBatchImport() {
+  const items = Array.from(SELECTED.values());
+  if (!items.length) return;
+  openTransferModal("move", "cli", items[0].profile, items.map(x => x.id), "desktop");
+}
+
+function openTransferModal(mode, srcKind, srcProfile, ids, preferDstKind) {
+  const opts = [];
+  for (const p of STATE.profiles) {
+    if (p.hasDesktop) opts.push({ val: `${p.name}|desktop`, lbl: `${p.name} (${p.email || "Desktop"}) — Desktop` });
+    opts.push({ val: `${p.name}|cli`, lbl: `${p.name} — CLI projects/` });
+  }
+  const def = opts.find(o => {
+    const [n, k] = o.val.split("|");
+    if (preferDstKind && k !== preferDstKind) return false;
+    return !(srcKind === k && n === srcProfile && mode === "move");
+  }) || opts[0];
+
+  openModal(
+    `${mode === "move" ? "Move" : "Copy"} ${ids.length} session(s)`,
+    `
+      <div class="form-row">
+        <label>Destination profile &amp; target</label>
+        <select id="selTransferDst">
+          ${opts.map(o => `<option value="${esc(o.val)}" ${o.val===def.val?"selected":""}>${esc(o.lbl)}</option>`).join("")}
+        </select>
+      </div>
+      ${srcKind === "desktop" ? `<label class="toggle-chip on"><input type="checkbox" id="chkTrKids" ${WITH_CHILDREN?"checked":""}> Include all descendant child sessions (preserves tree)</label>` : ""}
+    `,
+    `<button onclick="closeModal()">Cancel</button>
+     <button class="primary" onclick="submitTransferModal(${jsArg(mode)},${jsArg(srcKind)},${jsArg(srcProfile)},${jsArg(ids)})">Preview Plan →</button>`
+  );
+}
+function submitTransferModal(mode, srcKind, srcProfile, ids) {
+  const [dstProfile, dstKind] = document.getElementById("selTransferDst").value.split("|");
+  const kEl = document.getElementById("chkTrKids");
+  const payload = {
+    action: "transfer", mode, srcKind, srcProfile, sessionIds: ids,
+    withChildren: kEl ? kEl.checked : false, dstProfile, dstKind,
+  };
+  if (srcKind === "cli" && dstKind === "desktop" && mode === "move") payload.importMode = "link";
+  planAndConfirm(payload);
+}
+
+function openBatchRelocate() {
+  const items = Array.from(SELECTED.values());
+  if (!items.length) return;
+  openRelocateModal(items[0].kind === "desk" ? "desktop" : "cli", items[0].profile, items.map(x => x.id), "");
+}
+function openRelocateModal(srcKind, srcProfile, ids, curCwd) {
+  const repoOpts = STATE.repos.map(r => `<option value="${esc(r.cwd)}">${esc(r.name)} — ${esc(r.shortPath)}</option>`).join("");
+  openModal(
+    `Relocate Working Directory (${ids.length} session${ids.length>1?"s":""})`,
+    `
+      <div class="form-row">
+        <label>Pick an existing repo (optional)</label>
+        <select onchange="if(this.value) document.getElementById('inpRelDir').value = this.value">
+          <option value="">— choose known repo —</option>${repoOpts}
+        </select>
+      </div>
+      <div class="form-row">
+        <label>New directory path</label>
+        <input id="inpRelDir" type="text" value="${esc(curCwd)}" placeholder="/path/to/new/directory">
+      </div>
+      ${srcKind === "desktop" ? `<label class="toggle-chip on"><input type="checkbox" id="chkRelKids" ${WITH_CHILDREN?"checked":""}> Also relocate all descendant child sessions</label>` : ""}
+      <label class="toggle-chip"><input type="checkbox" id="chkRelRewrite"> Also rewrite historical cwd fields in .jsonl</label>
+    `,
+    `<button onclick="closeModal()">Cancel</button>
+     <button class="primary" onclick="submitRelocateModal(${jsArg(srcKind)},${jsArg(srcProfile)},${jsArg(ids)})">Preview Plan →</button>`
+  );
+}
+function submitRelocateModal(srcKind, srcProfile, ids) {
+  const newDir = document.getElementById("inpRelDir").value.trim();
+  const kEl = document.getElementById("chkRelKids");
+  planAndConfirm({
+    action: "relocate", srcKind, srcProfile, sessionIds: ids,
+    withChildren: kEl ? kEl.checked : false,
+    newDir,
+    rewriteCwd: document.getElementById("chkRelRewrite").checked,
+  });
+}
+
+function openReparentModal(profile, childId) {
+  const { tree, byId } = getTreeMap(profile);
+  const child = byId.get(childId);
+  const sub = new Set(collectSubtreeIds(profile, childId));
+  const cands = tree.nodes.filter(n => !sub.has(n.sessionId));
+  openModal(
+    `Reparent / Detach — ${child ? child.title : childId}`,
+    `
+      <div class="form-row">
+        <label>New Parent Session</label>
+        <select id="selNewParent">
+          <option value="">(Detach — make standalone root)</option>
+          ${cands.map(c => `<option value="${esc(c.sessionId)}">${esc(c.title)} (${esc(c.repo)}, ${esc(c.shortId)})</option>`).join("")}
+        </select>
+      </div>
+      <div class="form-row">
+        <label>Linkage Type</label>
+        <select id="selRepKind">
+          <option value="spawned">spawnedFrom (side / child session)</option>
+          <option value="fork">forkedFromSessionId (fork)</option>
+        </select>
+      </div>
+    `,
+    `<button onclick="closeModal()">Cancel</button>
+     <button class="primary" onclick="planAndConfirm({action:'reparent', profile:${jsArg(profile)}, childId:${jsArg(childId)}, newParentId: document.getElementById('selNewParent').value || null, kind: document.getElementById('selRepKind').value})">Preview Plan →</button>`
+  );
+}
+
+function openSyncModal() {
+  const desks = STATE.profiles.filter(p => p.hasDesktop);
+  if (desks.length < 2) { toast("Need at least 2 signed-in Desktop profiles to sync.", true); return; }
+  openModal(
+    "Two-Way Sync Desktop Code Sessions",
+    `
+      <div class="form-row"><label>Profile A</label><select id="syncA">${desks.map((d,i)=>`<option value="${esc(d.name)}" ${i===0?"selected":""}>${esc(d.label)}</option>`).join("")}</select></div>
+      <div class="form-row"><label>Profile B</label><select id="syncB">${desks.map((d,i)=>`<option value="${esc(d.name)}" ${i===1?"selected":""}>${esc(d.label)}</option>`).join("")}</select></div>
+    `,
+    `<button onclick="closeModal()">Cancel</button>
+     <button class="primary" onclick="planAndConfirm({action:'sync', profileA:document.getElementById('syncA').value, profileB:document.getElementById('syncB').value})">Preview Sync →</button>`
+  );
+}
+
+function openResetBridgeModal(targetId, repoLabel, transcriptCount) {
+  const desks = STATE.profiles.filter(p => p.hasDesktop);
+  openModal(
+    `Reset Expired Remote Control Server — ${repoLabel}`,
+    `
+      <div style="color:var(--muted);line-height:1.45;">
+        Archives <code>bridge-pointer.json</code> to a timestamped <code>.bak-*</code> and clears the broken pointer so you can start a fresh <code>claude remote-control</code> server cleanly.
+      </div>
+      ${transcriptCount && desks.length ? `
+        <div class="form-row">
+          <label>Optionally rescue ${transcriptCount} local transcript(s) into Desktop</label>
+          <select id="selRescueDesk">
+            <option value="">(Keep as local CLI transcripts only)</option>
+            ${desks.map(d => `<option value="${esc(d.name)}">Import into ${esc(d.label)}</option>`).join("")}
+          </select>
+        </div>
+      ` : ""}
+    `,
+    `<button onclick="closeModal()">Cancel</button>
+     <button class="danger" onclick="planAndConfirm({action:'bridge-repair', target:${jsArg(targetId)}, reset:true, rescueToDesktop: (document.getElementById('selRescueDesk')||{}).value || null})">Preview Reset →</button>`
+  );
+}
+
+function openDoctorModal() {
+  const checks = STATE.doctor.checks || [];
+  const rows = checks.map(c => {
+    const cls = c.level === "error" ? "red" : c.level === "warn" ? "amber" : "green";
+    return `<div style="padding:7px 9px;background:var(--bg);border:1px solid var(--border);border-radius:8px;">
+      <div style="display:flex;align-items:center;gap:6px;"><span class="badge ${cls}">${esc(c.level.toUpperCase())}</span><strong>${esc(c.check)}</strong></div>
+      <div style="margin-top:4px;">${esc(c.message)}</div>
+      ${c.fix ? `<div style="margin-top:3px;color:var(--cyan);font-size:11.5px;">Fix: ${esc(c.fix)}</div>` : ""}
+    </div>`;
+  }).join("");
+  openModal("claudiply doctor", rows || "<div>No checks reported.</div>", `<button onclick="closeModal()">Close</button>`);
+}
+
+function copyText(txt) {
+  navigator.clipboard?.writeText(txt).then(() => toast("Copied to clipboard")).catch(() => toast("Copy failed — select manually", true));
+}
+
+async function shutdownServer() {
+  await apiPost("/api/shutdown", {});
+  document.body.innerHTML = `<div style="padding:40px;font-family:sans-serif;color:var(--text);"><h2>claudiply Web Workbench stopped.</h2><p style="color:var(--muted);">You can close this browser tab.</p></div>`;
+}
+
+// Keyboard shortcut: '/' focuses search, Escape closes modal or clears selection
+window.addEventListener("keydown", e => {
+  if (e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
+    e.preventDefault();
+    document.getElementById("searchInput").focus();
+  } else if (e.key === "Escape") {
+    if (!document.getElementById("modalRoot").classList.contains("hidden")) closeModal();
+    else if (SELECTED.size) { SELECTED.clear(); renderAll(); }
+  }
+});
+
+loadState();
+</script>
+</body>
+</html>

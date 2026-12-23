@@ -1,0 +1,712 @@
+"""Local zero-dependency HTTP + JSON API server for `claudiply ui`.
+
+Binds to 127.0.0.1 with a random per-launch auth token and exposes the exact
+same discovery, dry-run planning, and atomic execution engine used by the CLI.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import secrets
+import threading
+import urllib.parse
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+if __package__:
+    from . import cli as core
+else:
+    import cli as core  # type: ignore
+
+
+def build_ui_state(
+    desk_root: Optional[Path] = None,
+    include_archived: bool = False,
+) -> Dict[str, Any]:
+    """Build complete JSON snapshot of profiles, trees, CLI sessions, bridges, repos, and doctor."""
+    desk_profiles = core.discover_profiles(desk_root=desk_root)
+    all_profiles = core.discover_all_profiles(desk_profiles)
+    os_name = core.detect_os_name()
+
+    # Map shared projects/ families
+    proj_groups: Dict[str, List[str]] = {}
+    for h in all_profiles:
+        if h.projects_dir.exists():
+            proj_groups.setdefault(os.path.realpath(h.projects_dir), []).append(h.name)
+
+    profiles_out: List[Dict[str, Any]] = []
+    desktop_trees: Dict[str, Dict[str, Any]] = {}
+    repo_map: Dict[str, Dict[str, Any]] = {}
+
+    def _note_repo(cwd: str, label: str) -> None:
+        if not cwd:
+            return
+        norm = os.path.normpath(cwd)
+        if norm not in repo_map:
+            repo_map[norm] = {
+                "cwd": norm,
+                "shortPath": core.short_path(norm),
+                "name": label or Path(norm).name or norm,
+                "exists": Path(norm).is_dir(),
+                "count": 0,
+            }
+        repo_map[norm]["count"] += 1
+
+    handle_by_name = {h.name: h for h in all_profiles}
+
+    # Pre-fetch running Claude processes once (avoid spawning `ps` per session!)
+    running_procs = core._list_claude_processes()
+
+    # Pre-index CLI transcripts once per unique projects/ realpath
+    transcript_index_by_proj: Dict[str, Dict[str, Tuple[str, Path, Optional[Path]]]] = {}
+
+    def _get_transcript_index(pdir: Path) -> Dict[str, Tuple[str, Path, Optional[Path]]]:
+        if not pdir.is_dir():
+            return {}
+        rp = os.path.realpath(pdir)
+        if rp not in transcript_index_by_proj:
+            idx: Dict[str, Tuple[str, Path, Optional[Path]]] = {}
+            for jf in Path(rp).glob("*/*.jsonl"):
+                if not jf.is_file():
+                    continue
+                cid = jf.stem
+                sub = jf.parent / cid
+                idx[cid] = (jf.parent.name, jf, sub if sub.is_dir() else None)
+            transcript_index_by_proj[rp] = idx
+        return transcript_index_by_proj[rp]
+
+    for h in all_profiles:
+        rp = os.path.realpath(h.projects_dir) if h.projects_dir.exists() else ""
+        peers = [n for n in proj_groups.get(rp, []) if n != h.name] if rp else []
+        active_cnt = 0
+        arch_cnt = 0
+        if h.desk and h.desk.account_uuid:
+            all_s = core.load_sessions(h.desk, include_archived=True)
+            active_cnt = sum(1 for s in all_s if not s.is_archived)
+            arch_cnt = len(all_s) - active_cnt
+            shown = all_s if include_archived else [s for s in all_s if not s.is_archived]
+            graph = core.build_session_graph(shown)
+            tr_idx = _get_transcript_index(h.desk.projects_dir)
+
+            # Read git-worktrees.json once per Desktop profile
+            wt_by_sid: Dict[str, List[str]] = {}
+            wt_raw = core.load_json_safe(h.desk.worktrees_file) or {}
+            wts = wt_raw.get("worktrees")
+            if isinstance(wts, dict):
+                for wk, wv in wts.items():
+                    if isinstance(wv, dict) and wv.get("leasedBy"):
+                        wt_by_sid.setdefault(str(wv["leasedBy"]), []).append(wk)
+
+            nodes_out: List[Dict[str, Any]] = []
+            for s in shown:
+                lk = graph.links[s.session_id]
+                tr = tr_idx.get(s.cli_session_id) if s.cli_session_id else None
+                wt_leases = wt_by_sid.get(s.session_id, [])
+                needles = [n for n in (s.cli_session_id, s.session_id) if n]
+                pids = [pid for pid, cmd in running_procs if any(n in cmd for n in needles)] if needles else []
+                res_cmd = ""
+                if s.cli_session_id and tr:
+                    res_cmd, _, _ = core._format_cli_resume_command(s.cli_session_id, s.cwd, h, os_name)
+                _note_repo(s.cwd, s.repo_name)
+                tr_size = None
+                if tr:
+                    try:
+                        tr_size = core.human_bytes(tr[1].stat().st_size)
+                    except OSError:
+                        tr_size = None
+                nodes_out.append({
+                    "sessionId": s.session_id,
+                    "shortId": s.session_id.removeprefix("local_")[:8],
+                    "cliSessionId": s.cli_session_id,
+                    "profile": h.name,
+                    "title": s.title,
+                    "cwd": s.cwd,
+                    "shortCwd": core.short_path(s.cwd) if s.cwd else "",
+                    "repo": s.repo_name,
+                    "model": s.model,
+                    "completedTurns": s.completed_turns,
+                    "isArchived": s.is_archived,
+                    "createdAt": s.created_at,
+                    "lastActivityAt": s.last_activity_at,
+                    "age": core.human_age(s.last_activity_at),
+                    "hasSideNotes": s.has_side_notes,
+                    "worktreeLeases": wt_leases,
+                    "runningPids": pids,
+                    "hasTranscript": bool(tr),
+                    "transcriptSize": tr_size,
+                    "hasSubagents": bool(tr and tr[2]),
+                    "parentId": lk.parent_id,
+                    "parentKind": lk.parent_kind or None,
+                    "isOrphan": s.session_id in graph.orphans,
+                    "orphanParentId": graph.orphans.get(s.session_id),
+                    "children": graph.children_by_id.get(s.session_id, []),
+                    "peers": lk.peer_ids,
+                    "isWorktree": lk.is_worktree,
+                    "resumeCommand": res_cmd,
+                })
+            desktop_trees[h.name] = {"roots": graph.roots, "nodes": nodes_out}
+
+        profiles_out.append({
+            "name": h.name,
+            "label": h.label(),
+            "hasDesktop": h.has_desktop,
+            "hasCli": h.cli_dir.is_dir(),
+            "isCliOnly": h.is_cli_only,
+            "email": h.email or None,
+            "accountUuid": h.account_uuid,
+            "orgUuid": h.org_uuid,
+            "cliDir": core.short_path(str(h.cli_dir)),
+            "projectsRealpath": rp,
+            "sharedPeers": peers,
+            "activeSessions": active_cnt,
+            "archivedSessions": arch_cnt,
+            "cliLauncher": h.cli_launcher,
+            "deskLauncher": h.desk.launcher if h.desk else None,
+        })
+
+    # CLI sessions
+    cli_sessions = core.discover_cli_sessions(desk_profiles, quick=True)
+    cli_out: List[Dict[str, Any]] = []
+    for cs in cli_sessions:
+        _note_repo(cs.cwd, cs.repo_name)
+        ch = handle_by_name.get(cs.profile_name)
+        rcmd = ""
+        if ch:
+            rcmd, _, _ = core._format_cli_resume_command(cs.cli_session_id, cs.cwd, ch, os_name)
+        cli_out.append({
+            "cliSessionId": cs.cli_session_id,
+            "shortId": cs.cli_session_id[:8],
+            "profile": cs.profile_name,
+            "cliProfiles": cs.cli_profiles,
+            "title": cs.title,
+            "cwd": cs.cwd,
+            "shortCwd": core.short_path(cs.cwd) if cs.cwd else "",
+            "repo": cs.repo_name,
+            "slug": cs.slug,
+            "gitBranch": cs.git_branch or None,
+            "model": cs.model,
+            "completedTurns": cs.completed_turns,
+            "lastActivityAt": cs.last_activity_at,
+            "age": core.human_age(cs.last_activity_at),
+            "sizeBytes": cs.size_bytes,
+            "sizeLabel": core.human_bytes(cs.size_bytes),
+            "hasSubagents": bool(cs.subagent_dir),
+            "desktopProfiles": cs.desktop_profiles,
+            "resumeCommand": rcmd,
+        })
+
+    # Remote Control bridges (merged healthy + broken)
+    ptrs, _, _ = core.discover_bridge_pointers()
+    broken, _, _ = core.discover_broken_bridges()
+    brk_by_rp = {os.path.realpath(b.path): b for b in broken}
+    seen_rp: set = set()
+    bridges_out: List[Dict[str, Any]] = []
+    for p in ptrs:
+        rp = os.path.realpath(p.path)
+        seen_rp.add(rp)
+        bi = brk_by_rp.get(rp)
+        cmd_s, _, _ = core._format_reattach_command(p, "session-id" if p.session_id else "continue", os_name)
+        bridges_out.append({
+            "id": p.session_id or p.slug,
+            "path": str(p.path),
+            "shortPath": core.short_path(str(p.path)),
+            "slug": p.slug,
+            "repo": p.repo_label,
+            "cwd": p.cwd,
+            "shortCwd": core.short_path(p.cwd) if p.cwd else "",
+            "profile": p.primary_profile,
+            "cliProfiles": p.cli_profiles,
+            "sessionId": p.session_id,
+            "environmentId": p.environment_id,
+            "isLive": p.is_live,
+            "livePids": p.live_pids,
+            "isWorktree": p.is_worktree,
+            "isStale": p.is_stale_for_continue,
+            "accountMismatch": p.account_mismatch,
+            "hasBackup": p.has_backups,
+            "issues": bi.issues if bi else [],
+            "localTranscripts": [jf.stem for jf in bi.local_transcripts] if bi else [],
+            "reattachCommand": cmd_s,
+        })
+    for bi in broken:
+        rp = os.path.realpath(bi.path)
+        if rp in seen_rp:
+            continue
+        bridges_out.append({
+            "id": bi.slug,
+            "path": str(bi.path),
+            "shortPath": core.short_path(str(bi.path)),
+            "slug": bi.slug,
+            "repo": bi.repo_label,
+            "cwd": bi.inferred_cwd,
+            "shortCwd": core.short_path(bi.inferred_cwd) if bi.inferred_cwd else "",
+            "profile": bi.primary_profile,
+            "cliProfiles": bi.cli_profiles,
+            "sessionId": (bi.backup_data or {}).get("sessionId", ""),
+            "environmentId": (bi.backup_data or {}).get("environmentId", ""),
+            "isLive": False,
+            "livePids": [],
+            "isWorktree": core.WORKTREE_BRIDGE_MARKER in bi.slug,
+            "isStale": True,
+            "accountMismatch": False,
+            "hasBackup": bi.latest_valid_backup is not None,
+            "issues": bi.issues,
+            "localTranscripts": [jf.stem for jf in bi.local_transcripts],
+            "reattachCommand": "",
+        })
+
+    # Doctor checks
+    doc = core.run_doctor_checks(desk_profiles, desk_root=desk_root)
+    doc_errs = sum(1 for r in doc if r["level"] == "error")
+    doc_warns = sum(1 for r in doc if r["level"] == "warn")
+
+    repos_sorted = sorted(repo_map.values(), key=lambda x: (-x["count"], x["name"].lower()))
+
+    return {
+        "version": core.__version__,
+        "os": os_name,
+        "profiles": profiles_out,
+        "desktopTrees": desktop_trees,
+        "cliSessions": cli_out,
+        "bridges": bridges_out,
+        "repos": repos_sorted,
+        "doctor": {"checks": doc, "errors": doc_errs, "warnings": doc_warns},
+    }
+
+
+def handle_action(
+    body: Dict[str, Any],
+    desk_root: Optional[Path],
+    execute: bool,
+) -> Dict[str, Any]:
+    """Plan (execute=False) or apply (execute=True) any UI action using core claudiply primitives."""
+    action = str(body.get("action") or "")
+    force = bool(body.get("force", False))
+    desk_profiles = core.discover_profiles(desk_root=desk_root)
+    all_profiles = core.discover_all_profiles(desk_profiles)
+    handle_by_name = {h.name: h for h in all_profiles}
+    desk_by_name = {p.name: p for p in desk_profiles}
+
+    try:
+        # 1. Universal transfer: Desktop<->Desktop, CLI->Desktop, Desktop->CLI, CLI<->CLI
+        if action == "transfer":
+            mode = str(body.get("mode") or "move")
+            if mode not in ("move", "copy"):
+                return {"ok": False, "error": f"Invalid mode: {mode}"}
+            src_kind = str(body.get("srcKind") or "desktop")
+            src_prof_name = str(body.get("srcProfile") or "")
+            dst_prof_name = str(body.get("dstProfile") or "")
+            dst_kind = str(body.get("dstKind") or "desktop")
+            session_ids = [str(x) for x in (body.get("sessionIds") or []) if x]
+            with_children = bool(body.get("withChildren", False))
+
+            if not session_ids:
+                return {"ok": False, "error": "No sessions selected."}
+            if src_prof_name not in handle_by_name:
+                return {"ok": False, "error": f"Unknown source profile: {src_prof_name}"}
+            if dst_prof_name not in handle_by_name:
+                return {"ok": False, "error": f"Unknown destination profile: {dst_prof_name}"}
+            src_h = handle_by_name[src_prof_name]
+            dst_h = handle_by_name[dst_prof_name]
+
+            if dst_h.is_cli_only or not dst_h.has_desktop:
+                dst_kind = "cli"
+
+            warnings: List[str] = []
+            details: List[str] = []
+
+            if src_kind == "desktop" and dst_kind == "desktop":
+                if not src_h.desk or not dst_h.desk:
+                    return {"ok": False, "error": "Both profiles must be signed into Claude Desktop."}
+                if mode == "move" and src_h.name == dst_h.name:
+                    return {"ok": False, "error": "Source and destination Desktop profile are the same."}
+                all_src = core.load_sessions(src_h.desk, include_archived=True)
+                by_id = {s.session_id: s for s in all_src}
+                picked = [by_id[i] for i in session_ids if i in by_id]
+                if not picked:
+                    return {"ok": False, "error": "Selected Desktop session(s) not found."}
+                if with_children:
+                    picked = core.collect_subtree(all_src, [s.session_id for s in picked])
+                plans = [core.build_plan(mode, s, dst_h.desk) for s in picked]
+                id_map = {p.session.session_id: p.new_session_id for p in plans} if (mode == "copy" and len(plans) > 1) else None
+                for p in plans:
+                    tr_note = "shared projects/" if (p.mode == "move" and p.shared_projects_dir) else (
+                        f"transcript -> {p.new_cli_session_id[:8]}.jsonl" if p.transcript else "metadata only"
+                    )
+                    details.append(f"{p.session.title} ({p.session.session_id[:14]}) · {tr_note}")
+                    if p.strip_keys:
+                        details.append(f"  strip account fields: {', '.join(p.strip_keys)}")
+                    if p.running_pids:
+                        warnings.append(f"'{p.session.title}' appears live (PID {p.running_pids})")
+                    if p.dst_already_exists:
+                        warnings.append(f"Destination already contains {p.new_session_id}.json (requires force)")
+                if id_map:
+                    details.append("Remaps internal parent-child & peer session IDs on clone.")
+                summary = f"{mode.upper()} {len(plans)} Desktop session(s): {src_h.name} -> {dst_h.name} (Desktop)"
+                if execute:
+                    for p in plans:
+                        core.execute_plan(p, force=force, id_map=id_map)
+                    return {"ok": True, "summary": summary, "message": f"Completed: {summary}", "details": details}
+                return {"ok": True, "summary": summary, "details": details, "warnings": warnings, "count": len(plans)}
+
+            if src_kind == "desktop" and dst_kind == "cli":
+                if not src_h.desk:
+                    return {"ok": False, "error": "Source is not a Desktop profile."}
+                all_src = core.load_sessions(src_h.desk, include_archived=True)
+                by_id = {s.session_id: s for s in all_src}
+                picked = [by_id[i] for i in session_ids if i in by_id]
+                if not picked:
+                    return {"ok": False, "error": "Selected Desktop session(s) not found."}
+                if with_children:
+                    picked = core.collect_subtree(all_src, [s.session_id for s in picked])
+                d2c = [core.build_desk_to_cli_plan(mode, s, dst_h) for s in picked]
+                for p in d2c:
+                    details.append(f"{p.session.title} -> CLI {p.new_cli_session_id[:8]}.jsonl ({dst_h.name})")
+                    if p.running_pids:
+                        warnings.append(f"'{p.session.title}' appears live (PID {p.running_pids})")
+                    if p.dst_jsonl_exists:
+                        warnings.append(f"Destination already has {p.new_cli_session_id}.jsonl (requires force)")
+                summary = f"{mode.upper()} {len(d2c)} Desktop session(s) -> {dst_h.name} (CLI)"
+                if execute:
+                    for p in d2c:
+                        core.execute_desk_to_cli_plan(p, force=force)
+                    return {"ok": True, "summary": summary, "message": f"Completed: {summary}", "details": details}
+                return {"ok": True, "summary": summary, "details": details, "warnings": warnings, "count": len(d2c)}
+
+            # src_kind == "cli"
+            cli_pool = core.discover_cli_sessions(desk_profiles, profile_filter=src_h, quick=True)
+            c_by_id = {s.cli_session_id: s for s in cli_pool}
+            c_picked = [c_by_id[i] for i in session_ids if i in c_by_id]
+            if not c_picked:
+                # Fallback across all CLI sessions if profile filter differed in shared family
+                all_cli = core.discover_cli_sessions(desk_profiles, quick=True)
+                c_by_id = {s.cli_session_id: s for s in all_cli}
+                c_picked = [c_by_id[i] for i in session_ids if i in c_by_id]
+            if not c_picked:
+                return {"ok": False, "error": "Selected CLI session(s) not found."}
+
+            if dst_kind == "desktop":
+                if not dst_h.desk:
+                    return {"ok": False, "error": f"Destination '{dst_h.name}' is not signed into Claude Desktop."}
+                imp_mode = str(body.get("importMode") or mode)
+                if imp_mode not in ("link", "move", "copy"):
+                    imp_mode = mode
+                c2d = [core.build_cli_to_desk_plan(imp_mode, s, src_h, dst_h.desk) for s in c_picked]
+                for p in c2d:
+                    tr_s = "link in place" if (p.shared_projects_dir and p.mode != "copy") else f"{p.mode} transcript"
+                    details.append(f"{p.session.title} ({p.new_cli_session_id[:8]}) · {tr_s} -> {p.new_session_id[:14]}.json")
+                    if p.existing_desk_sid:
+                        warnings.append(f"'{p.session.title}' already linked as {p.existing_desk_sid} (use Copy or force)")
+                    if p.running_pids and p.mode == "move" and not p.shared_projects_dir:
+                        warnings.append(f"'{p.session.title}' appears live (PID {p.running_pids})")
+                summary = f"{imp_mode.upper()} {len(c2d)} CLI session(s) -> {dst_h.name} (Desktop)"
+                if execute:
+                    for p in c2d:
+                        core.execute_cli_to_desk_plan(p, force=force)
+                    return {"ok": True, "summary": summary, "message": f"Completed: {summary}", "details": details}
+                return {"ok": True, "summary": summary, "details": details, "warnings": warnings, "count": len(c2d)}
+
+            # CLI -> CLI
+            c2c = [core.build_cli_to_cli_plan(mode, s, src_h, dst_h) for s in c_picked]
+            for p in c2c:
+                if p.mode == "move" and p.shared_projects_dir:
+                    warnings.append(f"'{p.session.title}': {src_h.name} and {dst_h.name} already share projects/ (no file move needed)")
+                else:
+                    details.append(f"{p.session.title} -> {dst_h.name}/{p.session.slug}/{p.new_cli_session_id[:8]}.jsonl")
+                if p.running_pids and p.mode == "move":
+                    warnings.append(f"'{p.session.title}' appears live (PID {p.running_pids})")
+            summary = f"{mode.upper()} {len(c2c)} CLI session(s): {src_h.name} -> {dst_h.name} (CLI)"
+            if execute:
+                for p in c2c:
+                    core.execute_cli_to_cli_plan(p, force=force)
+                return {"ok": True, "summary": summary, "message": f"Completed: {summary}", "details": details}
+            return {"ok": True, "summary": summary, "details": details, "warnings": warnings, "count": len(c2c)}
+
+        # 2. Relocate CWD (single or subtree)
+        if action == "relocate":
+            src_kind = str(body.get("srcKind") or "desktop")
+            src_prof_name = str(body.get("srcProfile") or "")
+            session_ids = [str(x) for x in (body.get("sessionIds") or []) if x]
+            with_children = bool(body.get("withChildren", False))
+            raw_dir = str(body.get("newDir") or "").strip()
+            rewrite_cwd = bool(body.get("rewriteCwd", False))
+            single_prof = bool(body.get("singleProfile", False))
+
+            if not raw_dir:
+                return {"ok": False, "error": "Enter a target directory path."}
+            new_path = Path(os.path.normpath(os.path.abspath(os.path.expanduser(raw_dir))))
+            new_cwd = str(new_path)
+            warnings = []
+            if not new_path.is_dir():
+                if not force:
+                    return {"ok": False, "error": f"Directory does not exist: {new_cwd} (enable Force to relocate anyway)."}
+                warnings.append(f"Directory does not currently exist on disk: {new_cwd}")
+
+            if src_prof_name not in handle_by_name:
+                return {"ok": False, "error": f"Unknown profile: {src_prof_name}"}
+            src_h = handle_by_name[src_prof_name]
+            plans_r: List[core.RelocatePlan] = []
+            if src_kind == "desktop":
+                if not src_h.desk:
+                    return {"ok": False, "error": "Source is not a Desktop profile."}
+                all_s = core.load_sessions(src_h.desk, include_archived=True)
+                by_id = {s.session_id: s for s in all_s}
+                picked = [by_id[i] for i in session_ids if i in by_id]
+                if not picked:
+                    return {"ok": False, "error": "Selected Desktop session(s) not found."}
+                if with_children:
+                    picked = core.collect_subtree(all_s, [s.session_id for s in picked])
+                for ds in picked:
+                    plans_r.append(
+                        core.build_relocate_plan(
+                            new_cwd, src_h, desk_profiles, desk_session=ds,
+                            rewrite_cwd=rewrite_cwd, single_profile=single_prof,
+                        )
+                    )
+            else:
+                all_cli = core.discover_cli_sessions(desk_profiles, quick=True)
+                c_by_id = {s.cli_session_id: s for s in all_cli}
+                picked_c = [c_by_id[i] for i in session_ids if i in c_by_id]
+                if not picked_c:
+                    return {"ok": False, "error": "Selected CLI session(s) not found."}
+                for cs in picked_c:
+                    plans_r.append(
+                        core.build_relocate_plan(
+                            new_cwd, src_h, desk_profiles, cli_session=cs,
+                            rewrite_cwd=rewrite_cwd, single_profile=single_prof,
+                        )
+                    )
+
+            details = []
+            for p in plans_r:
+                tr_txt = f"move .jsonl -> {p.new_slug}/ + append relocated" if p.transcript else "Desktop metadata only"
+                desk_txt = f", update {len(p.affected_desk)} Desktop entry/entries" if p.affected_desk else ""
+                details.append(f"{p.title} ({core.short_path(p.old_cwd)} -> {core.short_path(new_cwd)}) · {tr_txt}{desk_txt}")
+                if p.running_pids:
+                    warnings.append(f"'{p.title}' appears live (PID {p.running_pids})")
+                if p.transcript and p.will_move_transcript and p.dst_jsonl and p.dst_jsonl.exists():
+                    warnings.append(f"Destination {p.new_slug}/{p.dst_jsonl.name} already exists (requires force)")
+
+            summary = f"RELOCATE {len(plans_r)} session(s) -> {core.short_path(new_cwd)}"
+            if execute:
+                for p in plans_r:
+                    core.execute_relocate_plan(p, force=force)
+                return {"ok": True, "summary": summary, "message": f"Completed: {summary}", "details": details}
+            return {"ok": True, "summary": summary, "details": details, "warnings": warnings, "count": len(plans_r)}
+
+        # 3. Reparent / Detach
+        if action == "reparent":
+            prof_name = str(body.get("profile") or "")
+            child_id = str(body.get("childId") or "")
+            new_parent_id = body.get("newParentId")
+            kind = str(body.get("kind") or "spawned")
+            if prof_name not in desk_by_name:
+                return {"ok": False, "error": f"Unknown Desktop profile: {prof_name}"}
+            dp = desk_by_name[prof_name]
+            all_s = core.load_sessions(dp, include_archived=True)
+            graph = core.build_session_graph(all_s)
+            if child_id not in graph.by_id:
+                return {"ok": False, "error": f"Child session not found: {child_id}"}
+            child = graph.by_id[child_id]
+            if new_parent_id:
+                new_parent_id = str(new_parent_id)
+                if new_parent_id not in graph.by_id:
+                    return {"ok": False, "error": f"Parent session not found: {new_parent_id}"}
+                if core.is_descendant(graph, child_id, new_parent_id):
+                    return {"ok": False, "error": "Cannot reparent a session under itself or one of its own descendants (would create a cycle)."}
+                par_title = graph.by_id[new_parent_id].title
+                summary = f"REPARENT '{child.title}' under '{par_title}' ({kind})"
+                details = [f"Profile: {prof_name}", f"Child: {child.title} ({child_id[:14]})", f"New Parent: {par_title} ({new_parent_id[:14]})"]
+            else:
+                new_parent_id = None
+                summary = f"DETACH '{child.title}' into a standalone root session"
+                details = [f"Profile: {prof_name}", f"Remove spawnedFrom / forkedFromSessionId / startChain from {child_id[:14]}"]
+
+            if execute:
+                core.execute_reparent(child, new_parent_id, kind=kind)
+                return {"ok": True, "summary": summary, "message": f"Completed: {summary}", "details": details}
+            return {"ok": True, "summary": summary, "details": details, "warnings": [], "count": 1}
+
+        # 4. Two-way Desktop sync
+        if action == "sync":
+            pa_name = str(body.get("profileA") or "")
+            pb_name = str(body.get("profileB") or "")
+            if pa_name not in desk_by_name or pb_name not in desk_by_name:
+                return {"ok": False, "error": "Choose two signed-in Desktop profiles."}
+            if pa_name == pb_name:
+                return {"ok": False, "error": "Choose two different profiles to sync."}
+            pa, pb = desk_by_name[pa_name], desk_by_name[pb_name]
+            a2b, b2a = core._sync_sessions_once(pa, pb, dry_run=not execute)
+            summary = f"SYNC {pa.name} <-> {pb.name} ({a2b} -> {pb.name}, {b2a} -> {pa.name})"
+            details = [f"{pa.name} -> {pb.name}: {a2b} update(s)", f"{pb.name} -> {pa.name}: {b2a} update(s)"]
+            return {"ok": True, "summary": summary, "message": f"Completed: {summary}", "details": details, "warnings": [], "count": a2b + b2a}
+
+        # 5. Remote Control bridge repair / reset
+        if action == "bridge-repair":
+            target = str(body.get("target") or "")
+            reset = bool(body.get("reset", False))
+            rescue_desk = body.get("rescueToDesktop") or None
+            new_dir = body.get("dir") or None
+            ns = argparse.Namespace(
+                target=target or None,
+                profile=body.get("profile") or None,
+                dir=new_dir,
+                session_id=body.get("sessionId") or None,
+                env_id=body.get("envId") or None,
+                update_account=bool(body.get("updateAccount", True)),
+                all_broken=not bool(target),
+                reset=reset,
+                rescue_to_desktop=rescue_desk,
+                reattach=False,
+                tmux=None,
+                exec=False,
+                dry_run=not execute,
+                yes=True,
+                force=force,
+                json=False,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                core.cmd_bridge_repair(ns, desk_profiles=desk_profiles)
+            out_lines = [ln.strip() for ln in buf.getvalue().splitlines() if ln.strip()]
+            summary = f"{'RESET' if reset else 'REPAIR'} Remote Control pointer ({target or 'all broken'})"
+            return {
+                "ok": True,
+                "summary": summary,
+                "message": f"Completed: {summary}",
+                "details": out_lines[:30],
+                "warnings": [],
+                "count": 1,
+            }
+
+        return {"ok": False, "error": f"Unknown action: {action}"}
+
+    except SystemExit as exc:
+        msg = str(exc).strip() or "Operation refused."
+        return {"ok": False, "error": msg}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def create_ui_server(
+    desk_root: Optional[Path] = None,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    token: Optional[str] = None,
+) -> Tuple[ThreadingHTTPServer, str, str]:
+    """Create (but do not block on serve_forever) a token-protected localhost UI server."""
+    auth_token = token or secrets.token_urlsafe(24)
+    html_path = Path(__file__).with_name("ui_app.html")
+    if not html_path.is_file():
+        raise SystemExit(f"error: Web UI asset missing at {html_path}")
+
+    class ClaudiplyUIHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:  # silence noisy access logs
+            return
+
+        def _send_json(self, data: Dict[str, Any], status: int = HTTPStatus.OK) -> None:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_token(self) -> bool:
+            hdr = self.headers.get("X-Claudiply-Token", "")
+            return secrets.compare_digest(hdr, auth_token)
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if parsed.path in ("/", "/index.html"):
+                qtok = (qs.get("token") or [""])[0]
+                if not secrets.compare_digest(qtok, auth_token):
+                    self.send_response(HTTPStatus.FORBIDDEN)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(b"Forbidden: open the tokenized URL printed by `claudiply ui`.\n")
+                    return
+                html = html_path.read_text(encoding="utf-8").replace("__CLAUDIPLY_TOKEN__", auth_token)
+                raw = html.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if parsed.path == "/api/state":
+                if not self._check_token():
+                    self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                inc_arch = (qs.get("archived") or ["0"])[0] in ("1", "true", "yes")
+                state = build_ui_state(desk_root=desk_root, include_archived=inc_arch)
+                self._send_json({"ok": True, **state})
+                return
+
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            if not self._check_token():
+                self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                return
+
+            if parsed.path == "/api/shutdown":
+                self._send_json({"ok": True, "message": "Shutting down claudiply ui server."})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+
+            if parsed.path in ("/api/plan", "/api/execute"):
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                    raw = self.rfile.read(clen) if clen > 0 else b"{}"
+                    body = json.loads(raw.decode("utf-8"))
+                    if not isinstance(body, dict):
+                        raise ValueError("JSON body must be an object")
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": f"Invalid JSON: {exc}"}, HTTPStatus.BAD_REQUEST)
+                    return
+                res = handle_action(body, desk_root=desk_root, execute=(parsed.path == "/api/execute"))
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+
+            self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+    srv = ThreadingHTTPServer((host, port), ClaudiplyUIHandler)
+    actual_port = srv.server_address[1]
+    url = f"http://{host}:{actual_port}/?token={auth_token}"
+    return srv, url, auth_token
+
+
+def run_ui_server(
+    desk_root: Optional[Path] = None,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    open_browser: bool = True,
+) -> int:
+    srv, url, _ = create_ui_server(desk_root=desk_root, host=host, port=port)
+    print(f"\n{core.ST.bold('claudiply Web Workbench')} {core.ST.dim(f'v{core.__version__}')}")
+    print(f"  URL  : {core.ST.cyan(url)}")
+    print(core.ST.dim("  Bound to localhost with a per-session token. Press Ctrl+C (or Stop Server in UI) to exit.\n"))
+    if open_browser:
+        threading.Timer(0.25, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped claudiply Web Workbench.")
+    finally:
+        srv.server_close()
+    return 0

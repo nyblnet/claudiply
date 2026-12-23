@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import os
 import re
@@ -96,10 +98,14 @@ class ClaudiplyTestCase(unittest.TestCase):
     def test_version_and_no_personal_strings_in_help_or_source(self) -> None:
         for flag in ("--version", "-V"):
             res = self.run_cli(flag, desk_root=False)
-            self.assertEqual(res.stdout.strip(), "claudiply 0.2.0")
+            self.assertEqual(res.stdout.strip(), "claudiply 0.3.0")
 
+        pkg_dir = REPO_ROOT / "src" / "claudiply"
         texts = [
             CLI_PATH.read_text(encoding="utf-8"),
+            (pkg_dir / "tui.py").read_text(encoding="utf-8"),
+            (pkg_dir / "ui_server.py").read_text(encoding="utf-8"),
+            (pkg_dir / "ui_app.html").read_text(encoding="utf-8"),
             README_PATH.read_text(encoding="utf-8"),
             Path(__file__).read_text(encoding="utf-8"),
             self.run_cli("--help", desk_root=False).stdout,
@@ -107,6 +113,7 @@ class ClaudiplyTestCase(unittest.TestCase):
         for sub in (
             "new-profile", "remove-profile", "profiles", "list", "show",
             "move", "copy", "import-cli", "resume", "relocate",
+            "tree", "reparent", "tui", "ui",
             "sync", "unshare", "bridge", "doctor",
         ):
             texts.append(self.run_cli(sub, "--help", desk_root=False).stdout)
@@ -901,6 +908,338 @@ class ClaudiplyTestCase(unittest.TestCase):
         self.assertTrue(any(dir_c.glob("bridge-pointer.json.bak-*")))
         desk_rescued = [json.loads(p.read_text(encoding="utf-8")) for p in work_desk.sdir.glob("local_*.json")]
         self.assertTrue(any(d.get("cliSessionId") == rescue_cli_id and d.get("title") == "Rescue this worktree task" for d in desk_rescued))
+
+    def test_tree_reparent_and_subtree_move_copy_relocate(self) -> None:
+        acc_w = "11111111-1111-1111-1111-111111111111"
+        acc_w2 = "22222222-2222-2222-2222-222222222222"
+        org_w = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+        base_cli = self._seed_base_cli("default")
+        work = self._seed_desk_profile("work", acc_w, org_w, "a@example.com", base_cli)
+        work2 = self._seed_desk_profile("work2", acc_w2, org_w, "b@example.com", base_cli)
+
+        repo_old = self.tmp / "repo_old"
+        repo_new = self.tmp / "repo_new"
+        repo_old.mkdir()
+        repo_new.mkdir()
+        slug_old = re.sub(r"[^A-Za-z0-9-]", "-", str(repo_old))
+        slug_new = re.sub(r"[^A-Za-z0-9-]", "-", str(repo_new))
+
+        p_sid = "local_aaaa1111-1111-1111-1111-111111111111"
+        c_sid = "local_bbbb2222-2222-2222-2222-222222222222"
+        g_sid = "local_cccc3333-3333-3333-3333-333333333333"
+        o_sid = "local_dddd4444-4444-4444-4444-444444444444"
+
+        p_cli = "1111aaaa-1111-1111-1111-111111111111"
+        c_cli = "2222bbbb-2222-2222-2222-222222222222"
+        g_cli = "3333cccc-3333-3333-3333-333333333333"
+
+        def _write_sess(sdir: Path, sid: str, cid: str, title: str, extra: dict) -> None:
+            meta = {
+                "recordKind": "ccd",
+                "sessionId": sid,
+                "cliSessionId": cid,
+                "title": title,
+                "cwd": str(repo_old),
+                "originCwd": str(repo_old),
+                "lastActivityAt": 1790000000000,
+                **extra,
+            }
+            (sdir / f"{sid}.json").write_text(json.dumps(meta), encoding="utf-8")
+            if cid:
+                jf = base_cli / "projects" / slug_old / f"{cid}.jsonl"
+                jf.parent.mkdir(parents=True, exist_ok=True)
+                jf.write_text(
+                    json.dumps({"type": "user", "sessionId": cid, "cwd": str(repo_old), "message": {"role": "user", "content": title}}) + "\n",
+                    encoding="utf-8",
+                )
+
+        _write_sess(work.sdir, p_sid, p_cli, "Parent Orchestrator", {"peerReceipts": [{"targetSessionId": c_sid}]})
+        _write_sess(work.sdir, c_sid, c_cli, "Child Side Task", {"spawnedFrom": {"sessionId": p_sid, "sideSession": True}, "startChain": {"firstSessionId": p_sid, "depth": 1}})
+        _write_sess(work.sdir, g_sid, g_cli, "Grandchild Fork", {"forkedFromSessionId": c_sid, "startChain": {"firstSessionId": p_sid, "depth": 2}})
+        _write_sess(work.sdir, o_sid, "", "Orphan Session", {"spawnedFrom": {"sessionId": "local_deadbeef-0000-0000-0000-000000000000", "sideSession": True}})
+
+        # 1. claudiply tree --json detects hierarchy, peers, and orphan
+        tree_json = json.loads(self.run_cli("tree", "work", "--peers", "--json").stdout)
+        self.assertEqual(len(tree_json), 1)
+        nodes = {n["sessionId"]: n for n in tree_json[0]["nodes"]}
+        self.assertEqual(nodes[p_sid]["children"], [c_sid])
+        self.assertEqual(nodes[c_sid]["parentId"], p_sid)
+        self.assertEqual(nodes[c_sid]["parentKind"], "side")
+        self.assertEqual(nodes[g_sid]["parentId"], c_sid)
+        self.assertEqual(nodes[g_sid]["parentKind"], "fork")
+        self.assertEqual(nodes[p_sid]["peers"], [c_sid])
+        self.assertTrue(nodes[o_sid]["isOrphan"])
+
+        # 2. Subtree COPY remaps internal spawnedFrom / forkedFromSessionId / startChain / peerReceipts!
+        self.run_cli("copy", p_sid, "work2", "--from", "work", "--with-children", "--yes")
+        w2_docs = [json.loads(p.read_text(encoding="utf-8")) for p in work2.sdir.glob("local_*.json")]
+        self.assertEqual(len(w2_docs), 3)
+        by_title = {d["title"]: d for d in w2_docs}
+        new_p = by_title["Parent Orchestrator"]["sessionId"]
+        new_c = by_title["Child Side Task"]["sessionId"]
+        new_g = by_title["Grandchild Fork"]["sessionId"]
+        self.assertNotIn(new_p, {p_sid, c_sid, g_sid})
+        self.assertEqual(by_title["Child Side Task"]["spawnedFrom"]["sessionId"], new_p)
+        self.assertEqual(by_title["Child Side Task"]["startChain"]["firstSessionId"], new_p)
+        self.assertEqual(by_title["Grandchild Fork"]["forkedFromSessionId"], new_c)
+        self.assertEqual(by_title["Grandchild Fork"]["startChain"]["firstSessionId"], new_p)
+        self.assertEqual(by_title["Parent Orchestrator"]["peerReceipts"][0]["targetSessionId"], new_c)
+
+        # 3. Reparent refuses cycles, supports re-linking orphan, and supports --detach
+        cyc = self.run_cli("reparent", p_sid, g_sid, "--from", "work", "--yes", check=False)
+        self.assertNotEqual(cyc.returncode, 0)
+        self.run_cli("reparent", o_sid, p_sid, "--from", "work", "--yes")
+        o_upd = json.loads((work.sdir / f"{o_sid}.json").read_text(encoding="utf-8"))
+        self.assertEqual(o_upd["spawnedFrom"]["sessionId"], p_sid)
+        self.run_cli("reparent", o_sid, "--from", "work", "--detach", "--yes")
+        o_det = json.loads((work.sdir / f"{o_sid}.json").read_text(encoding="utf-8"))
+        self.assertNotIn("spawnedFrom", o_det)
+
+        # 4. Relocate --with-children moves ALL 3 transcripts to repo_new slug and updates Desktop CWDs
+        self.run_cli("relocate", p_sid, str(repo_new), "--from", "work", "--with-children", "--yes")
+        for cid in (p_cli, c_cli, g_cli):
+            self.assertFalse((base_cli / "projects" / slug_old / f"{cid}.jsonl").exists())
+            self.assertTrue((base_cli / "projects" / slug_new / f"{cid}.jsonl").is_file())
+        for sid in (p_sid, c_sid, g_sid):
+            d = json.loads((work.sdir / f"{sid}.json").read_text(encoding="utf-8"))
+            self.assertEqual(d["cwd"], str(repo_new))
+
+        # 5. Move --with-children moves entire 3-node subtree to work2 preserving original parent-child IDs
+        self.run_cli("move", p_sid, "work2", "--from", "work", "--with-children", "--yes")
+        for sid in (p_sid, c_sid, g_sid):
+            self.assertFalse((work.sdir / f"{sid}.json").exists())
+            self.assertTrue((work2.sdir / f"{sid}.json").is_file())
+
+    def test_tui_state_and_live_curses_smoke(self) -> None:
+        import pty
+        import select
+        import sys as _sys
+
+        acc_w = "11111111-1111-1111-1111-111111111111"
+        org_w = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        base_cli = self._seed_base_cli("default")
+        work = self._seed_desk_profile("work", acc_w, org_w, "a@example.com", base_cli)
+
+        repo_dir = self.tmp / "tui_repo"
+        repo_dir.mkdir()
+        slug = re.sub(r"[^A-Za-z0-9-]", "-", str(repo_dir))
+        p_sid = "local_11110000-0000-0000-0000-000000000001"
+        c_sid = "local_22220000-0000-0000-0000-000000000002"
+        p_cli = "99990000-0000-0000-0000-000000000001"
+        (work.sdir / f"{p_sid}.json").write_text(json.dumps({
+            "recordKind": "ccd", "sessionId": p_sid, "cliSessionId": p_cli,
+            "title": "TUI Root", "cwd": str(repo_dir), "lastActivityAt": 1790000000000,
+        }), encoding="utf-8")
+        (work.sdir / f"{c_sid}.json").write_text(json.dumps({
+            "recordKind": "ccd", "sessionId": c_sid, "cliSessionId": "",
+            "title": "TUI Child", "cwd": str(repo_dir), "lastActivityAt": 1790000001000,
+            "spawnedFrom": {"sessionId": p_sid, "sideSession": True},
+        }), encoding="utf-8")
+        jf = base_cli / "projects" / slug / f"{p_cli}.jsonl"
+        jf.parent.mkdir(parents=True, exist_ok=True)
+        jf.write_text(json.dumps({"type": "user", "sessionId": p_cli, "cwd": str(repo_dir), "message": {"role": "user", "content": "TUI Root"}}) + "\n", encoding="utf-8")
+
+        # 1. Headless TuiState verification
+        src_dir = str(REPO_ROOT / "src")
+        if src_dir not in _sys.path:
+            _sys.path.insert(0, src_dir)
+        from claudiply import tui as tui_mod
+
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.tmp)
+        try:
+            st = tui_mod.TuiState(desk_root=self.desk_root)
+            self.assertGreaterEqual(len(st.tabs), 3)  # Desk:work, CLI, RC
+            self.assertEqual([r.kind for r in st.rows], ["repo", "desk", "desk"])
+            st.cursor = 1  # TUI Root
+            cnt = st.select_subtree_current()
+            self.assertEqual(cnt, 2)
+            st.toggle_collapse()
+            self.assertEqual(len(st.rows), 2)  # child folded
+            insp_txt = "\n".join(t for t, _ in st.inspector_lines())
+            self.assertIn("TUI Root", insp_txt)
+            self.assertIn("TUI Child", insp_txt)
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+
+        # 2. Live PTY curses smoke test: open TUI, switch tab, open help '?', close, quit 'q'
+        master, slave = pty.openpty()
+        env = {**self.env, "TERM": "xterm-256color", "LINES": "30", "COLUMNS": "110"}
+        proc = subprocess.Popen(
+            ["python3", str(CLI_PATH), "--desk-root", str(self.desk_root), "tui"],
+            stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+        )
+        os.close(slave)
+        time.sleep(0.35)
+        for key in (b"\t", b"?", b"q", b"q"):
+            os.write(master, key)
+            time.sleep(0.12)
+        out = b""
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            r, _, _ = select.select([master], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(master, 4096)
+                    if not chunk:
+                        break
+                    out += chunk
+                except OSError:
+                    break
+            elif proc.poll() is not None:
+                break
+        os.close(master)
+        rc = proc.wait(timeout=5)
+        self.assertEqual(rc, 0, f"TUI exited with {rc}")
+        self.assertIn(b"claudiply", out)
+
+    def test_web_ui_server_api_auth_and_end_to_end_actions(self) -> None:
+        import sys as _sys
+        import threading
+        import urllib.error
+        import urllib.request
+
+        acc_w = "11111111-1111-1111-1111-111111111111"
+        acc_w2 = "22222222-2222-2222-2222-222222222222"
+        org_w = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+        base_cli = self._seed_base_cli("default")
+        work = self._seed_desk_profile("work", acc_w, org_w, "a@example.com", base_cli)
+        work2 = self._seed_desk_profile("work2", acc_w2, org_w, "b@example.com", base_cli)
+
+        repo1 = self.tmp / "web_repo1"
+        repo2 = self.tmp / "web_repo2"
+        repo1.mkdir()
+        repo2.mkdir()
+        slug1 = re.sub(r"[^A-Za-z0-9-]", "-", str(repo1))
+        slug2 = re.sub(r"[^A-Za-z0-9-]", "-", str(repo2))
+
+        p_sid = "local_77770000-0000-0000-0000-000000000001"
+        c_sid = "local_77770000-0000-0000-0000-000000000002"
+        p_cli = "77771111-0000-0000-0000-000000000001"
+        c_cli = "77772222-0000-0000-0000-000000000002"
+        solo_cli_id = "88883333-0000-0000-0000-000000000003"
+
+        (work.sdir / f"{p_sid}.json").write_text(json.dumps({
+            "recordKind": "ccd", "sessionId": p_sid, "cliSessionId": p_cli,
+            "title": "Web Parent", "cwd": str(repo1), "lastActivityAt": 1790000000000,
+        }), encoding="utf-8")
+        (work.sdir / f"{c_sid}.json").write_text(json.dumps({
+            "recordKind": "ccd", "sessionId": c_sid, "cliSessionId": c_cli,
+            "title": "Web Child", "cwd": str(repo1), "lastActivityAt": 1790000001000,
+            "spawnedFrom": {"sessionId": p_sid, "sideSession": True},
+        }), encoding="utf-8")
+        for cid, txt in ((p_cli, "Web Parent"), (c_cli, "Web Child"), (solo_cli_id, "CLI Only Task")):
+            jf = base_cli / "projects" / slug1 / f"{cid}.jsonl"
+            jf.parent.mkdir(parents=True, exist_ok=True)
+            jf.write_text(json.dumps({"type": "user", "sessionId": cid, "cwd": str(repo1), "message": {"role": "user", "content": txt}}) + "\n", encoding="utf-8")
+
+        src_dir = str(REPO_ROOT / "src")
+        if src_dir not in _sys.path:
+            _sys.path.insert(0, src_dir)
+        from claudiply import ui_server
+
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.tmp)
+        srv, url, tok = ui_server.create_ui_server(desk_root=self.desk_root, host="127.0.0.1", port=0)
+        base_url = url.split("?")[0].rstrip("/")
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1. Auth enforcement: GET / without token -> 403; GET /api/state without header -> 401
+            with self.assertRaises(urllib.error.HTTPError) as ctx403:
+                urllib.request.urlopen(f"{base_url}/")
+            self.assertEqual(ctx403.exception.code, 403)
+            ctx403.exception.close()
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx401:
+                urllib.request.urlopen(f"{base_url}/api/state")
+            self.assertEqual(ctx401.exception.code, 401)
+            ctx401.exception.close()
+
+            # 2. Tokenized index serves HTML workbench with token injected
+            with urllib.request.urlopen(url) as resp:
+                html = resp.read().decode("utf-8")
+            self.assertIn("claudiply", html)
+            self.assertIn(tok, html)
+
+            def _req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                req = urllib.request.Request(
+                    f"{base_url}{path}",
+                    data=data,
+                    method=method,
+                    headers={"X-Claudiply-Token": tok, "Content-Type": "application/json"},
+                )
+                try:
+                    with urllib.request.urlopen(req) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    code = e.code
+                    payload = json.loads(e.read().decode("utf-8"))
+                    e.close()
+                    return code, payload
+
+            # 3. GET /api/state exposes Desktop trees, CLI sessions, repos, and doctor
+            st_code, st_data = _req("GET", "/api/state")
+            self.assertEqual(st_code, 200)
+            self.assertIn("work", st_data["desktopTrees"])
+            self.assertEqual(len(st_data["desktopTrees"]["work"]["nodes"]), 2)
+            self.assertTrue(any(c["cliSessionId"] == solo_cli_id for c in st_data["cliSessions"]))
+
+            # 4. Plan + Execute subtree Copy (work -> work2) with parent-child ID remapping
+            tr_body = {
+                "action": "transfer", "mode": "copy", "srcKind": "desktop",
+                "srcProfile": "work", "sessionIds": [p_sid], "withChildren": True,
+                "dstProfile": "work2", "dstKind": "desktop",
+            }
+            c_plan, d_plan = _req("POST", "/api/plan", tr_body)
+            self.assertEqual(c_plan, 200)
+            self.assertEqual(d_plan["count"], 2)
+            c_exec, d_exec = _req("POST", "/api/execute", tr_body)
+            self.assertEqual(c_exec, 200)
+            self.assertTrue(d_exec["ok"])
+            w2_docs = {json.loads(p.read_text(encoding="utf-8"))["title"]: json.loads(p.read_text(encoding="utf-8")) for p in work2.sdir.glob("local_*.json")}
+            self.assertEqual(w2_docs["Web Child"]["spawnedFrom"]["sessionId"], w2_docs["Web Parent"]["sessionId"])
+
+            # 5. CLI -> Desktop import via Web API
+            c_imp, d_imp = _req("POST", "/api/execute", {
+                "action": "transfer", "mode": "move", "importMode": "link",
+                "srcKind": "cli", "srcProfile": "default", "sessionIds": [solo_cli_id],
+                "dstProfile": "work2", "dstKind": "desktop",
+            })
+            self.assertEqual(c_imp, 200)
+            self.assertTrue(d_imp["ok"])
+            self.assertEqual(len(list(work2.sdir.glob("local_*.json"))), 3)
+
+            # 6. Subtree Relocate CWD via Web API
+            c_rel, d_rel = _req("POST", "/api/execute", {
+                "action": "relocate", "srcKind": "desktop", "srcProfile": "work",
+                "sessionIds": [p_sid], "withChildren": True, "newDir": str(repo2),
+            })
+            self.assertEqual(c_rel, 200)
+            self.assertTrue((base_cli / "projects" / slug2 / f"{p_cli}.jsonl").is_file())
+            self.assertTrue((base_cli / "projects" / slug2 / f"{c_cli}.jsonl").is_file())
+
+            # 7. Reparent cycle rejected (400), detach succeeds (200)
+            c_cyc, d_cyc = _req("POST", "/api/execute", {
+                "action": "reparent", "profile": "work", "childId": p_sid, "newParentId": c_sid,
+            })
+            self.assertEqual(c_cyc, 400)
+            self.assertFalse(d_cyc["ok"])
+
+            c_det, d_det = _req("POST", "/api/execute", {
+                "action": "reparent", "profile": "work", "childId": c_sid, "newParentId": None,
+            })
+            self.assertEqual(c_det, 200)
+            self.assertNotIn("spawnedFrom", json.loads((work.sdir / f"{c_sid}.json").read_text(encoding="utf-8")))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            if old_home is not None:
+                os.environ["HOME"] = old_home
 
 
 class Tuple_Desk:

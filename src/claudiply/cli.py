@@ -41,7 +41,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 ACCOUNT_STRIP_KEYS_SAME_ORG = (
     "bridgeSessionIds",
     "remoteMcpServersConfig",
@@ -667,15 +667,28 @@ class DeskSession:
         return d.is_dir() and any(d.iterdir())
 
 
+_DESK_JSON_CACHE: Dict[str, Tuple[int, int, int, Dict[str, Any]]] = {}
+
+
 def load_sessions(profile: DeskProfile, include_archived: bool = True) -> List[DeskSession]:
     sdir = profile.sessions_dir
     if not sdir or not sdir.is_dir():
         return []
     sessions: List[DeskSession] = []
     for path in sdir.glob("local_*.json"):
-        data = load_json_safe(path)
-        if not data:
+        try:
+            st = path.stat()
+        except OSError:
             continue
+        ckey = str(path)
+        cached = _DESK_JSON_CACHE.get(ckey)
+        if cached and cached[0] == st.st_ino and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            data = cached[3]
+        else:
+            data = load_json_safe(path)
+            if not data:
+                continue
+            _DESK_JSON_CACHE[ckey] = (st.st_ino, st.st_mtime_ns, st.st_size, data)
         is_arch = bool(data.get("isArchived", False))
         if not include_archived and is_arch:
             continue
@@ -684,7 +697,7 @@ def load_sessions(profile: DeskProfile, include_archived: bool = True) -> List[D
         title = (data.get("title") or "").strip() or "(untitled)"
         cwd = data.get("cwd") or data.get("originCwd") or ""
         created = float(data.get("createdAt") or 0)
-        last_act = float(data.get("lastActivityAt") or created or path.stat().st_mtime * 1000)
+        last_act = float(data.get("lastActivityAt") or created or st.st_mtime * 1000)
         model = str(data.get("model") or "")
         turns = int(data.get("completedTurns") or 0)
         sessions.append(
@@ -831,6 +844,221 @@ def match_sessions(sessions: Sequence[DeskSession], query: str) -> List[DeskSess
 
 
 # ---------------------------------------------------------------------------
+# Parent-child & peer session graph (spawnedFrom, fork, startChain, peers)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SessionLinkInfo:
+    session_id: str
+    parent_id: Optional[str]       # Primary parent (spawnedFrom > forkedFromSessionId > startChain.firstSessionId)
+    parent_kind: str               # "", "side", "btw", "user-fork", "spawned", "fork", "chain"
+    spawned_from_id: Optional[str]
+    forked_from_id: Optional[str]
+    chain_root_id: Optional[str]
+    chain_depth: int
+    peer_ids: List[str]
+    is_worktree: bool
+
+
+@dataclass
+class SessionGraph:
+    by_id: Dict[str, DeskSession]
+    links: Dict[str, SessionLinkInfo]
+    children_by_id: Dict[str, List[str]]
+    roots: List[str]
+    orphans: Dict[str, str]        # session_id -> missing parent_id
+
+
+def extract_session_links(session: DeskSession) -> SessionLinkInfo:
+    raw = session.raw
+    sid = session.session_id
+
+    spawned_id: Optional[str] = None
+    spawned_kind = ""
+    sf = raw.get("spawnedFrom")
+    if isinstance(sf, dict):
+        sp = sf.get("sessionId")
+        if isinstance(sp, str) and sp and sp != sid:
+            spawned_id = sp
+            if sf.get("btw"):
+                spawned_kind = "btw"
+            elif sf.get("userFork"):
+                spawned_kind = "user-fork"
+            elif sf.get("sideSession"):
+                spawned_kind = "side"
+            else:
+                spawned_kind = "spawned"
+
+    forked_id: Optional[str] = None
+    ff = raw.get("forkedFromSessionId")
+    if isinstance(ff, str) and ff and ff != sid:
+        forked_id = ff
+
+    chain_root: Optional[str] = None
+    chain_depth = 0
+    sc = raw.get("startChain")
+    if isinstance(sc, dict):
+        fr = sc.get("firstSessionId")
+        if isinstance(fr, str) and fr and fr != sid:
+            chain_root = fr
+        try:
+            chain_depth = int(sc.get("depth") or 0)
+        except (TypeError, ValueError):
+            chain_depth = 0
+
+    parent_id: Optional[str] = None
+    parent_kind = ""
+    if spawned_id:
+        parent_id, parent_kind = spawned_id, spawned_kind
+    elif forked_id:
+        parent_id, parent_kind = forked_id, "fork"
+    elif chain_root:
+        parent_id, parent_kind = chain_root, "chain"
+
+    peer_ids: List[str] = []
+    seen_peers: set = set()
+    prs = raw.get("peerReceipts")
+    if isinstance(prs, list):
+        for pr in prs:
+            if isinstance(pr, dict):
+                tid = pr.get("targetSessionId")
+                if isinstance(tid, str) and tid and tid != sid and tid not in seen_peers:
+                    seen_peers.add(tid)
+                    peer_ids.append(tid)
+
+    is_wt = bool(raw.get("worktreePath") or raw.get("worktreeName"))
+    return SessionLinkInfo(
+        session_id=sid,
+        parent_id=parent_id,
+        parent_kind=parent_kind,
+        spawned_from_id=spawned_id,
+        forked_from_id=forked_id,
+        chain_root_id=chain_root,
+        chain_depth=chain_depth,
+        peer_ids=peer_ids,
+        is_worktree=is_wt,
+    )
+
+
+def build_session_graph(sessions: Sequence[DeskSession]) -> SessionGraph:
+    by_id: Dict[str, DeskSession] = {s.session_id: s for s in sessions}
+    links: Dict[str, SessionLinkInfo] = {s.session_id: extract_session_links(s) for s in sessions}
+    children_by_id: Dict[str, List[str]] = {s.session_id: [] for s in sessions}
+    orphans: Dict[str, str] = {}
+    roots: List[str] = []
+
+    for s in sessions:
+        info = links[s.session_id]
+        if info.parent_id and info.parent_id in by_id:
+            children_by_id[info.parent_id].append(s.session_id)
+        else:
+            if info.parent_id and info.parent_id not in by_id:
+                orphans[s.session_id] = info.parent_id
+            roots.append(s.session_id)
+
+    # Guard against cycles (if a cycle has no root, promote newest node in cycle to root)
+    visited: set = set()
+    def _mark(nid: str) -> None:
+        stack = [nid]
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            stack.extend(children_by_id.get(cur, []))
+
+    for r in roots:
+        _mark(r)
+    for s in sessions:
+        if s.session_id not in visited:
+            roots.append(s.session_id)
+            _mark(s.session_id)
+
+    # Sort roots by most recent activity; children by creation/activity
+    roots.sort(key=lambda sid: by_id[sid].last_activity_at, reverse=True)
+    for pid, kids in children_by_id.items():
+        kids.sort(key=lambda sid: by_id[sid].last_activity_at, reverse=True)
+
+    return SessionGraph(
+        by_id=by_id,
+        links=links,
+        children_by_id=children_by_id,
+        roots=roots,
+        orphans=orphans,
+    )
+
+
+def collect_subtree(sessions: Sequence[DeskSession], root_ids: Sequence[str]) -> List[DeskSession]:
+    """Return root sessions and all their descendants in topological (parent-before-child) order."""
+    graph = build_session_graph(sessions)
+    out: List[DeskSession] = []
+    seen: set = set()
+
+    def _visit(sid: str) -> None:
+        if sid in seen or sid not in graph.by_id:
+            return
+        seen.add(sid)
+        out.append(graph.by_id[sid])
+        for cid in graph.children_by_id.get(sid, []):
+            _visit(cid)
+
+    for rid in root_ids:
+        _visit(rid)
+    return out
+
+
+def is_descendant(graph: SessionGraph, ancestor_id: str, candidate_id: str) -> bool:
+    if ancestor_id == candidate_id:
+        return True
+    seen: set = set()
+    stack = list(graph.children_by_id.get(ancestor_id, []))
+    while stack:
+        cur = stack.pop()
+        if cur == candidate_id:
+            return True
+        if cur in seen:
+            continue
+        seen.add(cur)
+        stack.extend(graph.children_by_id.get(cur, []))
+    return False
+
+
+def reparent_session_payload(
+    raw: Dict[str, Any],
+    new_parent_id: Optional[str],
+    kind: str = "spawned",
+) -> Dict[str, Any]:
+    """Return an updated copy of Desktop session JSON reparented to new_parent_id (or detached if None)."""
+    payload = json.loads(json.dumps(raw))
+    if not new_parent_id:
+        payload.pop("spawnedFrom", None)
+        payload.pop("forkedFromSessionId", None)
+        payload.pop("startChain", None)
+        return payload
+
+    if kind == "fork":
+        payload.pop("spawnedFrom", None)
+        payload["forkedFromSessionId"] = new_parent_id
+    else:
+        sf = payload.get("spawnedFrom")
+        if not isinstance(sf, dict):
+            sf = {"sideSession": True}
+        sf["sessionId"] = new_parent_id
+        payload["spawnedFrom"] = sf
+    return payload
+
+
+def execute_reparent(
+    child: DeskSession,
+    new_parent_id: Optional[str],
+    kind: str = "spawned",
+) -> Dict[str, Any]:
+    updated = reparent_session_payload(child.raw, new_parent_id, kind=kind)
+    atomic_write_json(child.json_path, updated, indent=None, mode=0o600)
+    return updated
+
+
+# ---------------------------------------------------------------------------
 # Claude Code CLI session discovery (.jsonl transcripts)
 # ---------------------------------------------------------------------------
 
@@ -948,6 +1176,21 @@ def _read_jsonl_sample_lines(path: Path, quick: bool = True) -> List[str]:
     return lines
 
 
+_CLI_META_CACHE: Dict[Tuple[str, bool], Tuple[int, int, int, CliSession]] = {}
+_SKIP_JSONL_TYPES = (
+    '"type":"api-request-blob"',
+    '"type": "api-request-blob"',
+    '"type":"api-request-shape"',
+    '"type": "api-request-shape"',
+    '"type":"api-request"',
+    '"type": "api-request"',
+    '"type":"file-history-snapshot"',
+    '"type": "file-history-snapshot"',
+    '"type":"attachment"',
+    '"type": "attachment"',
+)
+
+
 def _parse_cli_session_meta(
     jsonl_path: Path,
     profile_name: str,
@@ -959,8 +1202,12 @@ def _parse_cli_session_meta(
     sid = jsonl_path.stem
     slug = jsonl_path.parent.name
     sub_dir = jsonl_path.parent / sid
+    ino = 0
+    mtime_ns = 0
     try:
         st = jsonl_path.stat()
+        ino = st.st_ino
+        mtime_ns = st.st_mtime_ns
         size_bytes = st.st_size
         mtime_ms = st.st_mtime * 1000.0
         ctime_ms = getattr(st, "st_birthtime", st.st_ctime) * 1000.0
@@ -968,6 +1215,33 @@ def _parse_cli_session_meta(
         size_bytes = 0
         mtime_ms = 0.0
         ctime_ms = 0.0
+
+    ckey = (str(jsonl_path), quick)
+    cached = _CLI_META_CACHE.get(ckey)
+    if cached and cached[0] == ino and cached[1] == mtime_ns and cached[2] == size_bytes:
+        base = cached[3]
+        return CliSession(
+            profile_name=profile_name,
+            cli_dir=cli_dir,
+            cli_profiles=list(cli_profiles),
+            cli_session_id=base.cli_session_id,
+            slug=base.slug,
+            jsonl_path=base.jsonl_path,
+            subagent_dir=(sub_dir if sub_dir.is_dir() else None),
+            title=base.title,
+            title_source=base.title_source,
+            cwd=base.cwd,
+            origin_cwd=base.origin_cwd,
+            git_branch=base.git_branch,
+            model=base.model,
+            effort=base.effort,
+            permission_mode=base.permission_mode,
+            created_at=base.created_at,
+            last_activity_at=base.last_activity_at,
+            completed_turns=base.completed_turns,
+            last_assistant_uuid=base.last_assistant_uuid,
+            size_bytes=base.size_bytes,
+        )
 
     custom_title = ""
     ai_title = ""
@@ -988,6 +1262,8 @@ def _parse_cli_session_meta(
     for line in _read_jsonl_sample_lines(jsonl_path, quick=quick):
         s = line.strip()
         if not s or not s.startswith("{"):
+            continue
+        if any(tok in s[:160] for tok in _SKIP_JSONL_TYPES):
             continue
         try:
             rec = json.loads(s)
@@ -1095,7 +1371,7 @@ def _parse_cli_session_meta(
     else:
         title, title_source = "(untitled)", "auto"
 
-    return CliSession(
+    res_cs = CliSession(
         profile_name=profile_name,
         cli_dir=cli_dir,
         cli_profiles=list(cli_profiles),
@@ -1117,6 +1393,9 @@ def _parse_cli_session_meta(
         last_assistant_uuid=last_asst_uuid,
         size_bytes=size_bytes,
     )
+    if ino:
+        _CLI_META_CACHE[ckey] = (ino, mtime_ns, size_bytes, res_cs)
+    return res_cs
 
 
 def discover_cli_sessions(
@@ -1439,7 +1718,11 @@ def print_plan(plans: Sequence[TransferPlan]) -> None:
                 print(f"      {ST.yellow(f'Note       : session appears active in PID(s) {pids_str}; copy is a point-in-time snapshot')}")
 
 
-def execute_plan(plan: TransferPlan, force: bool = False) -> None:
+def execute_plan(
+    plan: TransferPlan,
+    force: bool = False,
+    id_map: Optional[Dict[str, str]] = None,
+) -> None:
     s = plan.session
     dst_sdir = plan.dst.sessions_dir
     assert dst_sdir is not None
@@ -1468,7 +1751,26 @@ def execute_plan(plan: TransferPlan, force: bool = False) -> None:
             payload["lastAssistantCliSessionId"] = plan.new_cli_session_id
         payload["cliSessionId"] = plan.new_cli_session_id
     if plan.mode == "copy":
-        payload["forkedFromSessionId"] = s.session_id
+        remapped_parent = False
+        if id_map:
+            sf = payload.get("spawnedFrom")
+            if isinstance(sf, dict) and sf.get("sessionId") in id_map:
+                sf["sessionId"] = id_map[sf["sessionId"]]
+                remapped_parent = True
+            ff = payload.get("forkedFromSessionId")
+            if isinstance(ff, str) and ff in id_map:
+                payload["forkedFromSessionId"] = id_map[ff]
+                remapped_parent = True
+            sc = payload.get("startChain")
+            if isinstance(sc, dict) and sc.get("firstSessionId") in id_map:
+                sc["firstSessionId"] = id_map[sc["firstSessionId"]]
+            prs = payload.get("peerReceipts")
+            if isinstance(prs, list):
+                for pr in prs:
+                    if isinstance(pr, dict) and pr.get("targetSessionId") in id_map:
+                        pr["targetSessionId"] = id_map[pr["targetSessionId"]]
+        if not remapped_parent:
+            payload["forkedFromSessionId"] = s.session_id
         payload["isArchived"] = False
 
     for k in plan.strip_keys:
@@ -3123,8 +3425,14 @@ def cmd_transfer(mode: str, args: argparse.Namespace, profiles: Sequence[DeskPro
         assert dst_handle.desk is not None
         if mode == "move" and src_handle.name == dst_handle.name:
             raise SystemExit(f"error: source and destination profile are both '{src_handle.name}'.")
+        if getattr(args, "with_children", False) and src_handle.desk:
+            all_src = load_sessions(src_handle.desk, include_archived=True)
+            selected_desk = collect_subtree(all_src, [s.session_id for s in selected_desk])
         plans = [build_plan(mode, s, dst_handle.desk) for s in selected_desk]
+        id_map = {p.session.session_id: p.new_session_id for p in plans} if (mode == "copy" and len(plans) > 1) else None
         print_plan(plans)
+        if id_map:
+            print(f"\n  {ST.dim('Tree copy: internal parent-child & peer session IDs will be remapped to the cloned IDs.')}")
         if args.dry_run:
             print(f"\n{ST.dim('[dry-run] No changes made.')}")
             return 0
@@ -3135,7 +3443,7 @@ def cmd_transfer(mode: str, args: argparse.Namespace, profiles: Sequence[DeskPro
                 print("Cancelled.")
                 return 0
         for plan in plans:
-            execute_plan(plan, force=args.force)
+            execute_plan(plan, force=args.force, id_map=id_map)
         verb_past = "Moved" if mode == "move" else "Copied"
         plural = "session" if len(plans) == 1 else "sessions"
         print(f"\n{ST.green(f'Done! {verb_past} {len(plans)} {plural} -> {dst_handle.desk.label()}.')}")
@@ -3176,6 +3484,9 @@ def cmd_transfer(mode: str, args: argparse.Namespace, profiles: Sequence[DeskPro
 
     # 3. Desktop -> CLI
     if src_kind == "desktop" and dst_kind == "cli":
+        if getattr(args, "with_children", False) and src_handle.desk:
+            all_src = load_sessions(src_handle.desk, include_archived=True)
+            selected_desk = collect_subtree(all_src, [s.session_id for s in selected_desk])
         d2c_plans = [build_desk_to_cli_plan(mode, s, dst_handle) for s in selected_desk]
         print_desk_to_cli_plan(d2c_plans)
         if args.dry_run:
@@ -3656,8 +3967,145 @@ def _append_relocated_record(
         raise
 
 
+@dataclass
+class RelocatePlan:
+    title: str
+    cli_session_id: str
+    old_cwd: str
+    new_cwd: str
+    new_slug: str
+    src_handle: ProfileHandle
+    transcript: Optional[Tuple[str, Path, Optional[Path]]]
+    dst_jsonl: Optional[Path]
+    dst_sub: Optional[Path]
+    will_move_transcript: bool
+    affected_desk: List[DeskSession]
+    running_pids: List[int]
+    rewrite_cwd: bool
+
+
+def build_relocate_plan(
+    new_cwd: str,
+    src_handle: ProfileHandle,
+    profiles: Sequence[DeskProfile],
+    desk_session: Optional[DeskSession] = None,
+    cli_session: Optional[CliSession] = None,
+    rewrite_cwd: bool = False,
+    single_profile: bool = False,
+) -> RelocatePlan:
+    if desk_session is not None:
+        title = desk_session.title
+        cli_sid = desk_session.cli_session_id
+        old_cwd = desk_session.cwd
+        transcript = find_cli_transcript(desk_session.profile.projects_dir, cli_sid) if cli_sid else None
+        pids = find_running_pids(desk_session)
+    else:
+        assert cli_session is not None
+        title = cli_session.title
+        cli_sid = cli_session.cli_session_id
+        old_cwd = cli_session.cwd
+        transcript = (cli_session.slug, cli_session.jsonl_path, cli_session.subagent_dir)
+        pids = find_running_cli_pids(cli_sid)
+
+    new_slug = encode_project_slug(new_cwd)
+    affected_desk: List[DeskSession] = []
+    if desk_session is not None and (single_profile or not cli_sid):
+        affected_desk = [desk_session]
+    elif cli_sid:
+        src_proj_rp = os.path.realpath(src_handle.projects_dir) if src_handle.projects_dir.exists() else ""
+        for dp in profiles:
+            if not dp.account_uuid:
+                continue
+            if single_profile and desk_session and dp.name != desk_session.profile.name:
+                continue
+            if src_proj_rp and dp.projects_dir.exists() and os.path.realpath(dp.projects_dir) != src_proj_rp:
+                continue
+            for ds in load_sessions(dp, include_archived=True):
+                if ds.cli_session_id == cli_sid:
+                    affected_desk.append(ds)
+        if desk_session and all(d.json_path != desk_session.json_path for d in affected_desk):
+            affected_desk.insert(0, desk_session)
+
+    dst_jsonl: Optional[Path] = None
+    dst_sub: Optional[Path] = None
+    will_move = False
+    if transcript:
+        _, src_jsonl, src_sub = transcript
+        dst_proj_dir = src_jsonl.parent.parent / new_slug
+        dst_jsonl = dst_proj_dir / src_jsonl.name
+        dst_sub = (dst_proj_dir / src_sub.name) if src_sub else None
+        will_move = os.path.realpath(src_jsonl.parent) != os.path.realpath(dst_proj_dir)
+
+    return RelocatePlan(
+        title=title,
+        cli_session_id=cli_sid,
+        old_cwd=old_cwd,
+        new_cwd=new_cwd,
+        new_slug=new_slug,
+        src_handle=src_handle,
+        transcript=transcript,
+        dst_jsonl=dst_jsonl,
+        dst_sub=dst_sub,
+        will_move_transcript=will_move,
+        affected_desk=affected_desk,
+        running_pids=pids,
+        rewrite_cwd=rewrite_cwd,
+    )
+
+
+def execute_relocate_plan(plan: RelocatePlan, force: bool = False) -> None:
+    if plan.running_pids and not force:
+        raise SystemExit(
+            f"error: refusing to relocate active session '{plan.title}' "
+            f"(running Claude PID {', '.join(str(p) for p in plan.running_pids)}).\n"
+            f"Stop the session first, or pass --force."
+        )
+    if plan.transcript and plan.will_move_transcript and plan.dst_jsonl and plan.dst_jsonl.exists() and not force:
+        raise SystemExit(f"error: destination transcript already exists: {plan.dst_jsonl} (pass --force to overwrite).")
+
+    if plan.transcript and plan.dst_jsonl is not None:
+        _, src_jsonl, src_sub = plan.transcript
+        plan.dst_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        if plan.will_move_transcript:
+            shutil.copy2(src_jsonl, plan.dst_jsonl)
+            if src_sub and plan.dst_sub is not None:
+                if plan.dst_sub.exists():
+                    shutil.rmtree(plan.dst_sub)
+                shutil.copytree(src_sub, plan.dst_sub)
+        target_jsonl = plan.dst_jsonl if plan.will_move_transcript else src_jsonl
+        _append_relocated_record(
+            target_jsonl,
+            plan.cli_session_id,
+            plan.new_cwd,
+            old_cwd=plan.old_cwd,
+            rewrite_cwd=plan.rewrite_cwd,
+        )
+        if plan.will_move_transcript:
+            if src_jsonl.exists():
+                src_jsonl.unlink()
+            if src_sub and src_sub.exists():
+                shutil.rmtree(src_sub)
+
+    now_ms = int(time.time() * 1000)
+    new_path = Path(plan.new_cwd)
+    real_new = os.path.realpath(plan.new_cwd) if new_path.exists() else plan.new_cwd
+    for ds in plan.affected_desk:
+        payload = json.loads(json.dumps(ds.raw))
+        payload["cwd"] = plan.new_cwd
+        payload["originCwd"] = plan.new_cwd
+        payload["folderPlace"] = {"cwd": plan.new_cwd, "realPath": real_new}
+        moves = payload.get("cwdMoves")
+        if not isinstance(moves, list):
+            moves = []
+        moves.append({"at": now_ms, "directory": plan.new_cwd})
+        payload["cwdMoves"] = moves
+        for stale_k in ("gitAnchors", "gitAnchorsFolderRealpath", "gitAnchorsLookupOnly", "worktreePath", "worktreeName", "sourceRepo", "sourceBranch"):
+            payload.pop(stale_k, None)
+        atomic_write_json(ds.json_path, payload, indent=None, mode=0o600)
+
+
 def cmd_relocate(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
-    """Change the working directory (CWD) of a Claude Desktop Code or CLI session."""
+    """Change the working directory (CWD) of a Claude Desktop Code or CLI session (or entire subtree)."""
     is_tty = sys.stdin.isatty() and sys.stdout.isatty()
     all_profiles = discover_all_profiles(profiles)
     if not all_profiles:
@@ -3678,7 +4126,6 @@ def cmd_relocate(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> i
             for p in search_desk:
                 dpool.extend(load_sessions(p, include_archived=True))
             dm = match_sessions(dpool, args.session)
-            # When relocating across synced Desktop profiles (same cliSessionId + same projects/), treat synced copies as one logical session
             if (
                 len(dm) > 1
                 and not args.single_profile
@@ -3736,25 +4183,13 @@ def cmd_relocate(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> i
             picked_cli = prompt_cli_sessions(cpool, f"CLI sessions in {ST.cyan(src_handle.label())}", single=True)[0]
 
     assert src_handle is not None
-    if picked_desk is not None:
-        title = picked_desk.title
-        cli_sid = picked_desk.cli_session_id
-        old_cwd = picked_desk.cwd
-        transcript = find_cli_transcript(picked_desk.profile.projects_dir, cli_sid) if cli_sid else None
-        pids = find_running_pids(picked_desk)
-    else:
-        assert picked_cli is not None
-        title = picked_cli.title
-        cli_sid = picked_cli.cli_session_id
-        old_cwd = picked_cli.cwd
-        transcript = (picked_cli.slug, picked_cli.jsonl_path, picked_cli.subagent_dir)
-        pids = find_running_cli_pids(cli_sid)
+    old_cwd_display = picked_desk.cwd if picked_desk else (picked_cli.cwd if picked_cli else "")
 
     raw_new_dir = args.new_dir
     if not raw_new_dir:
         if not is_tty:
             raise SystemExit("error: specify <new-dir> when running non-interactively.")
-        print(f"\nCurrent working directory: {short_path(old_cwd) if old_cwd else '(unknown)'}")
+        print(f"\nCurrent working directory: {short_path(old_cwd_display) if old_cwd_display else '(unknown)'}")
         try:
             raw_new_dir = input("New working directory path: ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -3771,134 +4206,353 @@ def cmd_relocate(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> i
             f"error: target directory does not exist: {new_cwd}\n"
             f"Create it first, or pass --force to relocate anyway."
         )
-    if old_cwd and os.path.normpath(old_cwd) == new_cwd:
-        print(ST.yellow(f"Session '{title}' is already in {short_path(new_cwd)}."))
-        return 0
 
-    new_slug = encode_project_slug(new_cwd)
-    # Find ALL Desktop session entries in the same projects/ family pointing to this cliSessionId
-    # (or just the picked Desktop session if it has no cliSessionId / --single-profile)
-    affected_desk: List[DeskSession] = []
-    if picked_desk is not None and (args.single_profile or not cli_sid):
-        affected_desk = [picked_desk]
-    elif cli_sid:
-        src_proj_rp = os.path.realpath(src_handle.projects_dir) if src_handle.projects_dir.exists() else ""
-        for dp in profiles:
-            if not dp.account_uuid:
-                continue
-            if args.single_profile and picked_desk and dp.name != picked_desk.profile.name:
-                continue
-            if src_proj_rp and dp.projects_dir.exists() and os.path.realpath(dp.projects_dir) != src_proj_rp:
-                continue
-            for ds in load_sessions(dp, include_archived=True):
-                if ds.cli_session_id == cli_sid:
-                    affected_desk.append(ds)
-        if picked_desk and all(d.json_path != picked_desk.json_path for d in affected_desk):
-            affected_desk.insert(0, picked_desk)
+    rel_plans: List[RelocatePlan] = []
+    if picked_desk is not None:
+        targets = [picked_desk]
+        if getattr(args, "with_children", False):
+            all_src = load_sessions(picked_desk.profile, include_archived=True)
+            targets = collect_subtree(all_src, [picked_desk.session_id])
+        for t in targets:
+            if t.cwd and os.path.normpath(t.cwd) == new_cwd and len(targets) == 1:
+                print(ST.yellow(f"Session '{t.title}' is already in {short_path(new_cwd)}."))
+                return 0
+            rel_plans.append(
+                build_relocate_plan(
+                    new_cwd,
+                    src_handle,
+                    profiles,
+                    desk_session=t,
+                    rewrite_cwd=bool(args.rewrite_cwd),
+                    single_profile=bool(args.single_profile),
+                )
+            )
+    else:
+        assert picked_cli is not None
+        if picked_cli.cwd and os.path.normpath(picked_cli.cwd) == new_cwd:
+            print(ST.yellow(f"Session '{picked_cli.title}' is already in {short_path(new_cwd)}."))
+            return 0
+        rel_plans.append(
+            build_relocate_plan(
+                new_cwd,
+                src_handle,
+                profiles,
+                cli_session=picked_cli,
+                rewrite_cwd=bool(args.rewrite_cwd),
+                single_profile=bool(args.single_profile),
+            )
+        )
 
-    print(f"\n{ST.bold('Plan: RELOCATE session working directory')}")
-    print(f"  Session  : {ST.bold(title)}  {ST.dim(cli_sid or (picked_desk.session_id if picked_desk else ''))}")
-    print(f"  Old CWD  : {short_path(old_cwd) if old_cwd else '(unknown)'}")
-    print(f"  New CWD  : {ST.cyan(short_path(new_cwd))}")
+    plural = "session" if len(rel_plans) == 1 else "sessions"
+    print(f"\n{ST.bold(f'Plan: RELOCATE {len(rel_plans)} {plural} -> {short_path(new_cwd)}')}")
     if not new_path.is_dir():
         print(f"  {ST.yellow('Note     : target directory does not currently exist on disk (--force)')}")
-
-    dst_jsonl: Optional[Path] = None
-    dst_sub: Optional[Path] = None
-    will_move_transcript = False
-    if transcript:
-        old_slug, src_jsonl, src_sub = transcript
-        dst_proj_dir = src_jsonl.parent.parent / new_slug
-        dst_jsonl = dst_proj_dir / src_jsonl.name
-        dst_sub = (dst_proj_dir / src_sub.name) if src_sub else None
-        will_move_transcript = os.path.realpath(src_jsonl.parent) != os.path.realpath(dst_proj_dir)
-        extra = " + subagents" if src_sub else ""
-        if will_move_transcript:
-            print(f"  CLI Move : {old_slug}/{src_jsonl.name}{extra} -> {new_slug}/")
+    for i, plan in enumerate(rel_plans, 1):
+        prefix = f"\n  [{i}] " if len(rel_plans) > 1 else "\n  "
+        print(f"{prefix}{ST.bold(plan.title)}  {ST.dim(plan.cli_session_id or '')}")
+        print(f"      Old CWD  : {short_path(plan.old_cwd) if plan.old_cwd else '(unknown)'}")
+        if plan.transcript:
+            old_slug, src_jsonl, src_sub = plan.transcript
+            extra = " + subagents" if src_sub else ""
+            if plan.will_move_transcript:
+                print(f"      CLI Move : {old_slug}/{src_jsonl.name}{extra} -> {plan.new_slug}/")
+            else:
+                print(f"      CLI Move : already under {plan.new_slug}/")
+            rw_note = " + rewrite old cwd records" if plan.rewrite_cwd else ""
+            print(f"      JSONL    : append native `relocated` record{rw_note}")
+            if plan.will_move_transcript and plan.dst_jsonl and plan.dst_jsonl.exists():
+                print(f"      {ST.yellow(f'Conflict : destination {plan.new_slug}/{src_jsonl.name} already exists (requires --force)')}")
         else:
-            print(f"  CLI Move : already under {new_slug}/")
-        rw_note = " + rewrite old cwd records" if args.rewrite_cwd else ""
-        print(f"  JSONL    : append native `relocated` record{rw_note}")
-        if will_move_transcript and dst_jsonl.exists():
-            print(f"  {ST.yellow(f'Conflict : destination {new_slug}/{src_jsonl.name} already exists (requires --force)')}")
-    else:
-        print(f"  CLI Move : {ST.yellow('no local .jsonl transcript found (Desktop metadata only)')}")
-
-    if affected_desk:
-        labels = ", ".join(f"{d.profile.name}:{d.session_id[:14]}" for d in affected_desk)
-        print(f"  Desktop  : update cwd, originCwd, folderPlace, cwdMoves on {len(affected_desk)} entry/entries ({labels})")
-        if any(d.raw.get("worktreePath") or d.raw.get("gitAnchors") for d in affected_desk):
-            print("  Cleanup  : clear old gitAnchors / worktreePath metadata so Desktop re-anchors cleanly")
-
-    if pids:
-        print(f"  {ST.red('WARNING  : session appears active in running Claude PID(s): ' + ', '.join(str(p) for p in pids))}")
+            print(f"      CLI Move : {ST.yellow('no local .jsonl transcript found (Desktop metadata only)')}")
+        if plan.affected_desk:
+            labels = ", ".join(f"{d.profile.name}:{d.session_id[:14]}" for d in plan.affected_desk)
+            print(f"      Desktop  : update cwd, originCwd, folderPlace, cwdMoves on {len(plan.affected_desk)} entry/entries ({labels})")
+            if any(d.raw.get("worktreePath") or d.raw.get("gitAnchors") for d in plan.affected_desk):
+                print("      Cleanup  : clear old gitAnchors / worktreePath metadata so Desktop re-anchors cleanly")
+        if plan.running_pids:
+            print(f"      {ST.red('WARNING  : session appears active in running Claude PID(s): ' + ', '.join(str(p) for p in plan.running_pids))}")
 
     if args.dry_run:
         print(f"\n{ST.dim('[dry-run] No changes made.')}")
         return 0
-    if pids and not args.force:
-        raise SystemExit(
-            f"error: refusing to relocate active session (running Claude PID {', '.join(str(p) for p in pids)}).\n"
-            f"Stop the session first, or pass --force."
-        )
-    if transcript and will_move_transcript and dst_jsonl and dst_jsonl.exists() and not args.force:
-        raise SystemExit(f"error: destination transcript already exists: {dst_jsonl} (pass --force to overwrite).")
 
     if not args.yes:
         if not is_tty:
             raise SystemExit("error: pass --yes to confirm in non-interactive mode (or --dry-run to preview).")
-        if not confirm(f"Relocate '{title}' to {short_path(new_cwd)}?"):
+        if not confirm(f"Relocate {len(rel_plans)} {plural} to {short_path(new_cwd)}?"):
             print("Cancelled.")
             return 0
 
-    # 1. Move CLI transcript + subagent dir and append native relocated record
-    if transcript and dst_jsonl is not None:
-        _, src_jsonl, src_sub = transcript
-        dst_jsonl.parent.mkdir(parents=True, exist_ok=True)
-        if will_move_transcript:
-            shutil.copy2(src_jsonl, dst_jsonl)
-            if src_sub and dst_sub is not None:
-                if dst_sub.exists():
-                    shutil.rmtree(dst_sub)
-                shutil.copytree(src_sub, dst_sub)
-        target_jsonl = dst_jsonl if will_move_transcript else src_jsonl
-        _append_relocated_record(
-            target_jsonl,
-            cli_sid,
-            new_cwd,
-            old_cwd=old_cwd,
-            rewrite_cwd=bool(args.rewrite_cwd),
-        )
-        if will_move_transcript:
-            if src_jsonl.exists():
-                src_jsonl.unlink()
-            if src_sub and src_sub.exists():
-                shutil.rmtree(src_sub)
+    for plan in rel_plans:
+        execute_relocate_plan(plan, force=args.force)
 
-    # 2. Update affected Desktop local_*.json files
-    now_ms = int(time.time() * 1000)
-    real_new = os.path.realpath(new_cwd) if new_path.exists() else new_cwd
-    for ds in affected_desk:
-        payload = json.loads(json.dumps(ds.raw))
-        payload["cwd"] = new_cwd
-        payload["originCwd"] = new_cwd
-        payload["folderPlace"] = {"cwd": new_cwd, "realPath": real_new}
-        moves = payload.get("cwdMoves")
-        if not isinstance(moves, list):
-            moves = []
-        moves.append({"at": now_ms, "directory": new_cwd})
-        payload["cwdMoves"] = moves
-        for stale_k in ("gitAnchors", "gitAnchorsFolderRealpath", "gitAnchorsLookupOnly", "worktreePath", "worktreeName", "sourceRepo", "sourceBranch"):
-            payload.pop(stale_k, None)
-        atomic_write_json(ds.json_path, payload, indent=None, mode=0o600)
-
-    print(f"\n{ST.green(f'Done! Relocated {title!r} -> {short_path(new_cwd)}.')}")
-    if cli_sid:
-        cmd_str, _, _ = _format_cli_resume_command(cli_sid, new_cwd, src_handle, detect_os_name())
+    print(f"\n{ST.green(f'Done! Relocated {len(rel_plans)} {plural} -> {short_path(new_cwd)}.')}")
+    if len(rel_plans) == 1 and rel_plans[0].cli_session_id:
+        cmd_str, _, _ = _format_cli_resume_command(rel_plans[0].cli_session_id, new_cwd, src_handle, detect_os_name())
         print(ST.dim(f"CLI resume : {cmd_str}"))
-    if affected_desk:
+    if any(p.affected_desk for p in rel_plans):
         print(ST.dim("Desktop    : Reload (Cmd+R / Ctrl+R) or reopen Claude Desktop to see the updated folder."))
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Parent-child session tree visualization & reparenting (tree / reparent)
+# ---------------------------------------------------------------------------
+
+def cmd_tree(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Render parent-child session trees across Desktop (and optionally CLI) profiles."""
+    if args.profile:
+        target_profiles = [resolve_profile(args.profile, profiles)]
+    else:
+        target_profiles = [p for p in profiles if p.account_uuid]
+
+    if args.json:
+        out_profs = []
+        for p in target_profiles:
+            sessions = load_sessions(p, include_archived=args.all)
+            if args.repo:
+                rq = args.repo.lower()
+                sessions = [s for s in sessions if rq in s.repo_name.lower() or rq in s.cwd.lower()]
+            graph = build_session_graph(sessions)
+            if args.search:
+                matched_ids = {s.session_id for s in match_sessions(sessions, args.search)}
+                # Include ancestors & descendants of matched nodes so trees stay coherent
+                keep: set = set(matched_ids)
+                for mid in list(matched_ids):
+                    cur = mid
+                    while cur in graph.links and graph.links[cur].parent_id and graph.links[cur].parent_id in graph.by_id:
+                        par = graph.links[cur].parent_id
+                        assert par is not None
+                        if par in keep:
+                            break
+                        keep.add(par)
+                        cur = par
+                    for desc in collect_subtree(sessions, [mid]):
+                        keep.add(desc.session_id)
+                sessions = [s for s in sessions if s.session_id in keep]
+                graph = build_session_graph(sessions)
+
+            nodes = []
+            for s in sessions:
+                lk = graph.links[s.session_id]
+                nodes.append({
+                    "sessionId": s.session_id,
+                    "cliSessionId": s.cli_session_id,
+                    "title": s.title,
+                    "cwd": s.cwd,
+                    "repo": s.repo_name,
+                    "isArchived": s.is_archived,
+                    "lastActivityAt": s.last_activity_at,
+                    "parentId": lk.parent_id,
+                    "parentKind": lk.parent_kind or None,
+                    "isOrphan": s.session_id in graph.orphans,
+                    "children": graph.children_by_id.get(s.session_id, []),
+                    "peers": lk.peer_ids,
+                    "isWorktree": lk.is_worktree,
+                })
+            out_profs.append({"profile": p.name, "roots": graph.roots, "nodes": nodes})
+        print(json.dumps(out_profs, indent=2))
+        return 0
+
+    if not target_profiles:
+        print(ST.yellow("No signed-in Claude Desktop profiles found."))
+        return 0
+
+    for p in target_profiles:
+        sessions = load_sessions(p, include_archived=args.all)
+        if args.repo:
+            rq = args.repo.lower()
+            sessions = [s for s in sessions if rq in s.repo_name.lower() or rq in s.cwd.lower()]
+        graph = build_session_graph(sessions)
+        if args.search:
+            matched_ids = {s.session_id for s in match_sessions(sessions, args.search)}
+            keep: set = set(matched_ids)
+            for mid in list(matched_ids):
+                cur = mid
+                while cur in graph.links and graph.links[cur].parent_id and graph.links[cur].parent_id in graph.by_id:
+                    par = graph.links[cur].parent_id
+                    assert par is not None
+                    if par in keep:
+                        break
+                    keep.add(par)
+                    cur = par
+                for desc in collect_subtree(sessions, [mid]):
+                    keep.add(desc.session_id)
+            sessions = [s for s in sessions if s.session_id in keep]
+            graph = build_session_graph(sessions)
+
+        print(f"\n{ST.bold(f'Session tree — {p.label()}')} {ST.dim(f'({len(sessions)} sessions, {len(graph.roots)} roots)')}")
+        if not sessions:
+            print(ST.dim("  (no matching sessions)"))
+            continue
+
+        # Group roots by repo_name for readability
+        by_repo: Dict[str, List[str]] = {}
+        for rid in graph.roots:
+            rname = graph.by_id[rid].repo_name
+            by_repo.setdefault(rname, []).append(rid)
+
+        printed: set = set()
+
+        def _render_node(sid: str, prefix: str, is_last: bool, is_root: bool) -> None:
+            if sid in printed:
+                return
+            printed.add(sid)
+            s = graph.by_id[sid]
+            lk = graph.links[sid]
+            short_id = sid.removeprefix("local_")[:8]
+            tags: List[str] = []
+            if not is_root and lk.parent_kind:
+                tags.append(lk.parent_kind)
+            if sid in graph.orphans:
+                tags.append(f"orphan->{graph.orphans[sid].removeprefix('local_')[:8]}")
+            if lk.is_worktree:
+                tags.append("wt")
+            if s.is_archived:
+                tags.append("arch")
+            if args.peers and lk.peer_ids:
+                tags.append(f"{len(lk.peer_ids)} peer(s)")
+            tag_str = (" " + ST.cyan(f"[{', '.join(tags)}]")) if tags else ""
+            branch = "" if is_root else ("└── " if is_last else "├── ")
+            title_s = ST.dim(s.title) if s.is_archived else ST.bold(s.title) if is_root else s.title
+            print(f"  {prefix}{branch}{title_s}  {ST.dim(short_id)}  {ST.dim(human_age(s.last_activity_at))}{tag_str}")
+            kids = graph.children_by_id.get(sid, [])
+            next_prefix = prefix + ("" if is_root else ("    " if is_last else "│   "))
+            for k_i, cid in enumerate(kids):
+                _render_node(cid, next_prefix, k_i == len(kids) - 1, False)
+
+        for rname, rids in sorted(by_repo.items(), key=lambda kv: max(graph.by_id[x].last_activity_at for x in kv[1]), reverse=True):
+            print(f"\n  {ST.yellow(rname)}")
+            for r_i, rid in enumerate(rids):
+                _render_node(rid, "  ", r_i == len(rids) - 1, True)
+
+    return 0
+
+
+def cmd_reparent(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Re-link a Desktop session under a new parent session or detach it into a standalone root."""
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    search_profiles = [resolve_profile(args.from_profile, profiles)] if args.from_profile else [p for p in profiles if p.account_uuid]
+    if not search_profiles:
+        raise SystemExit("error: no signed-in Claude Desktop profiles found.")
+
+    pool: List[DeskSession] = []
+    for p in search_profiles:
+        pool.extend(load_sessions(p, include_archived=True))
+
+    if args.child:
+        matches = match_sessions(pool, args.child)
+        if not matches:
+            raise SystemExit(f"error: no Desktop session matched child '{args.child}'.")
+        if len(matches) > 1:
+            if is_tty:
+                p0 = matches[0].profile if len({m.profile.name for m in matches}) == 1 else prompt_profile("Matches span multiple profiles — choose profile", list({m.profile.name: m.profile for m in matches}.values()))
+                child = prompt_sessions(p0, initial_filter=args.child, include_archived=True)[0]
+            else:
+                print(f"error: '{args.child}' matched {len(matches)} sessions; pass --from or a fuller ID:", file=sys.stderr)
+                render_sessions_table(matches[:15], show_profile=True)
+                return 1
+        else:
+            child = matches[0]
+    else:
+        if not is_tty:
+            raise SystemExit("error: specify <child> when running non-interactively.")
+        p0 = search_profiles[0] if len(search_profiles) == 1 else prompt_profile("Which profile has the session to reparent?", search_profiles)
+        child = prompt_sessions(p0, include_archived=False)[0]
+
+    prof_sessions = load_sessions(child.profile, include_archived=True)
+    graph = build_session_graph(prof_sessions)
+    old_link = graph.links.get(child.session_id)
+
+    new_parent: Optional[DeskSession] = None
+    if not args.detach:
+        if args.new_parent:
+            p_matches = match_sessions(prof_sessions, args.new_parent)
+            if not p_matches:
+                raise SystemExit(f"error: no session in '{child.profile.name}' matched new parent '{args.new_parent}'.")
+            if len(p_matches) > 1:
+                if is_tty:
+                    new_parent = prompt_sessions(child.profile, initial_filter=args.new_parent, include_archived=True)[0]
+                else:
+                    print(f"error: '{args.new_parent}' matched {len(p_matches)} sessions; be more specific:", file=sys.stderr)
+                    render_sessions_table(p_matches[:15])
+                    return 1
+            else:
+                new_parent = p_matches[0]
+        elif is_tty:
+            if confirm("Detach this session into a standalone root (no parent)?"):
+                args.detach = True
+            else:
+                new_parent = prompt_sessions(child.profile, include_archived=False)[0]
+        else:
+            raise SystemExit("error: specify <new-parent> or pass --detach.")
+
+    if new_parent is not None:
+        if is_descendant(graph, child.session_id, new_parent.session_id):
+            raise SystemExit(
+                f"error: cannot reparent '{child.title}' under '{new_parent.title}' — that would create a cycle."
+            )
+
+    print(f"\n{ST.bold('Plan: DETACH session' if args.detach else 'Plan: REPARENT session')}")
+    print(f"  Profile    : {ST.cyan(child.profile.label())}")
+    print(f"  Child      : {ST.bold(child.title)}  {ST.dim(child.session_id)}")
+    old_p_str = f"{old_link.parent_id} ({old_link.parent_kind})" if (old_link and old_link.parent_id) else "(none / root)"
+    print(f"  Old Parent : {old_p_str}")
+    if args.detach:
+        print(f"  New Parent : {ST.cyan('(none — standalone root)')}")
+    else:
+        assert new_parent is not None
+        print(f"  New Parent : {ST.cyan(new_parent.title)}  {ST.dim(new_parent.session_id)} ({args.kind})")
+
+    if args.dry_run:
+        print(f"\n{ST.dim('[dry-run] No changes made.')}")
+        return 0
+    if not args.yes:
+        if not is_tty:
+            raise SystemExit("error: pass --yes to confirm in non-interactive mode (or --dry-run to preview).")
+        if not confirm("Apply linkage update?"):
+            print("Cancelled.")
+            return 0
+
+    execute_reparent(child, None if args.detach else (new_parent.session_id if new_parent else None), kind=args.kind)
+    print(f"\n{ST.green('Updated parent-child linkage.')}")
+    print(ST.dim("Next: reload (Cmd+R / Ctrl+R) or reopen Claude Desktop to see the updated sidebar nesting."))
+    return 0
+
+
+def _import_sibling_module(mod_name: str) -> Any:
+    """Import sibling module (`tui` or `ui_server`) whether run as package or standalone script."""
+    if __package__:
+        return __import__(f"{__package__}.{mod_name}", fromlist=[mod_name])
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    return __import__(mod_name)
+
+
+def cmd_tui(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Launch the full-screen interactive split-pane TUI."""
+    try:
+        mod = _import_sibling_module("tui")
+    except Exception as exc:
+        raise SystemExit(f"error: could not load TUI module ({exc}).")
+    return int(mod.run_tui(profiles, desk_root=args.desk_root, dry_run=args.dry_run))
+
+
+def cmd_ui(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Launch the local zero-dependency Web Workbench."""
+    try:
+        mod = _import_sibling_module("ui_server")
+    except Exception as exc:
+        raise SystemExit(f"error: could not load Web UI module ({exc}).")
+    return int(
+        mod.run_ui_server(
+            desk_root=args.desk_root,
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_open,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -6906,7 +7560,7 @@ def cmd_doctor(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int
     return 0
 
 
-def run_wizard(profiles: Sequence[DeskProfile], dry_run: bool = False) -> int:
+def run_wizard(profiles: Sequence[DeskProfile], dry_run: bool = False, desk_root: Optional[Path] = None) -> int:
     print()
     render_profiles_table(profiles)
     all_profiles = discover_all_profiles(profiles)
@@ -6918,6 +7572,11 @@ def run_wizard(profiles: Sequence[DeskProfile], dry_run: bool = False) -> int:
     print(f"\n{ST.bold('What would you like to do?')}")
     actions: Dict[str, Tuple[str, str]] = {}
     idx = 1
+
+    actions[str(idx)] = ("ui", "Open graphical Web Workbench in browser (Board + Interactive Graph)")
+    idx += 1
+    actions[str(idx)] = ("tui", "Launch full-screen interactive split-pane TUI (tree + inspector)")
+    idx += 1
 
     if len(all_profiles) >= 2:
         actions[str(idx)] = ("move", "Move session(s) across profiles or CLI <-> Desktop")
@@ -6936,6 +7595,9 @@ def run_wizard(profiles: Sequence[DeskProfile], dry_run: bool = False) -> int:
         actions[str(idx)] = ("resume", "Resume a Desktop or CLI session in Claude Code CLI (Desktop/CLI -> CLI)")
         idx += 1
         actions[str(idx)] = ("relocate", "Change a session's working directory (relocate CWD)")
+        idx += 1
+    if signed_in_desk:
+        actions[str(idx)] = ("tree", "View parent-child session tree / reparent sessions")
         idx += 1
     if len(signed_in_desk) >= 2:
         actions[str(idx)] = ("sync", "Sync Desktop Code sessions between two profiles")
@@ -6969,17 +7631,26 @@ def run_wizard(profiles: Sequence[DeskProfile], dry_run: bool = False) -> int:
         return 0
 
     selected_act = actions.get(choice, (choice,))[0]
+    if selected_act in ("ui", "web", "gui"):
+        ns = argparse.Namespace(host="127.0.0.1", port=0, no_open=False, desk_root=desk_root)
+        return cmd_ui(ns, profiles)
+    if selected_act in ("tui", "curses"):
+        ns = argparse.Namespace(desk_root=desk_root, dry_run=dry_run)
+        return cmd_tui(ns, profiles)
+    if selected_act in ("tree", "reparent"):
+        ns = argparse.Namespace(profile=None, repo="", search="", all=False, peers=True, json=False)
+        return cmd_tree(ns, profiles)
     if selected_act in ("move", "m"):
         ns = argparse.Namespace(
             session=None, to_profile=None, from_profile=None,
-            cli=False, to_cli=False,
+            cli=False, to_cli=False, with_children=False,
             dry_run=dry_run, yes=False, force=False, all=False,
         )
         return cmd_transfer("move", ns, profiles)
     if selected_act in ("copy", "c"):
         ns = argparse.Namespace(
             session=None, to_profile=None, from_profile=None,
-            cli=False, to_cli=False,
+            cli=False, to_cli=False, with_children=False,
             dry_run=dry_run, yes=False, force=False, all=False,
         )
         return cmd_transfer("copy", ns, profiles)
@@ -7000,7 +7671,7 @@ def run_wizard(profiles: Sequence[DeskProfile], dry_run: bool = False) -> int:
     if selected_act in ("relocate", "mv-cwd", "rehome"):
         ns = argparse.Namespace(
             session=None, new_dir=None, from_profile=None,
-            cli=False, rewrite_cwd=False, single_profile=False,
+            cli=False, rewrite_cwd=False, single_profile=False, with_children=False,
             dry_run=dry_run, yes=False, force=False,
         )
         return cmd_relocate(ns, profiles)
@@ -7182,6 +7853,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_tr.add_argument("--from", dest="from_profile", default=None, help="Source profile name")
         p_tr.add_argument("--cli", action="store_true", help="Pick/match source from Claude Code CLI (.jsonl) sessions")
         p_tr.add_argument("--to-cli", action="store_true", help="Transfer to destination CLI projects/ only (no Desktop wrapper)")
+        p_tr.add_argument("--with-children", "--tree", dest="with_children", action="store_true", help="Include all descendant child sessions (remaps internal parent-child IDs on copy)")
         p_tr.add_argument("-a", "--all", action="store_true", help="Include archived Desktop sessions in interactive picker")
         p_tr.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview plan without modifying files")
         p_tr.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
@@ -7222,17 +7894,57 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel = sub.add_parser(
         "relocate",
         aliases=["mv-cwd", "rehome"],
-        help="Change the working directory (CWD) of a Desktop Code or CLI session",
+        help="Change the working directory (CWD) of a Desktop Code or CLI session (or entire subtree)",
     )
     p_rel.add_argument("session", nargs="?", help="Desktop or CLI session ID/prefix or title (omit for interactive picker)")
     p_rel.add_argument("new_dir", nargs="?", help="New working directory path")
     p_rel.add_argument("--from", dest="from_profile", default=None, help="Source profile name")
     p_rel.add_argument("--cli", action="store_true", help="Match against CLI (.jsonl) sessions directly")
+    p_rel.add_argument("--with-children", "--tree", dest="with_children", action="store_true", help="Also relocate all descendant child sessions in the same subtree")
     p_rel.add_argument("--rewrite-cwd", action="store_true", help="Also rewrite historical cwd fields inside the .jsonl transcript (in addition to appending native `relocated` record)")
     p_rel.add_argument("--single-profile", action="store_true", help="Only update the matched Desktop profile (do not update sibling synced Desktop profiles)")
     p_rel.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview relocation plan without modifying files")
     p_rel.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
     p_rel.add_argument("-f", "--force", action="store_true", help="Allow non-existent directory, overwrite collision, or relocate active session")
+
+    p_tree = sub.add_parser(
+        "tree",
+        aliases=["graph"],
+        help="Visualize parent-child session trees (spawnedFrom / fork / startChain / peers)",
+    )
+    p_tree.add_argument("profile", nargs="?", help="Desktop profile name (omit for all profiles)")
+    p_tree.add_argument("--repo", default="", help="Filter by repo name or path substring")
+    p_tree.add_argument("-s", "--search", default="", help="Filter sessions (retains matching ancestors & descendants)")
+    p_tree.add_argument("-a", "--all", action="store_true", help="Include archived sessions")
+    p_tree.add_argument("--peers", action="store_true", help="Display peer-message receipt counts")
+    p_tree.add_argument("--json", action="store_true", help="Output JSON tree structure")
+
+    p_rep = sub.add_parser(
+        "reparent",
+        aliases=["link"],
+        help="Re-link a Desktop session under a new parent session or detach it into a standalone root",
+    )
+    p_rep.add_argument("child", nargs="?", help="Child session ID/prefix or title")
+    p_rep.add_argument("new_parent", nargs="?", help="New parent session ID/prefix or title (omit with --detach)")
+    p_rep.add_argument("--from", dest="from_profile", default=None, help="Desktop profile name")
+    p_rep.add_argument("--detach", action="store_true", help="Remove parent linkage so the session becomes a standalone root")
+    p_rep.add_argument("--kind", choices=["spawned", "fork"], default="spawned", help="Linkage field to update (default: spawned)")
+    p_rep.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview linkage update without modifying files")
+    p_rep.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+
+    sub.add_parser(
+        "tui",
+        help="Launch the full-screen interactive split-pane TUI (tree navigator, inspector, subtree actions)",
+    )
+
+    p_ui = sub.add_parser(
+        "ui",
+        aliases=["web", "gui"],
+        help="Launch the local zero-dependency Web Workbench (Board + Interactive Graph with drag-and-drop)",
+    )
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=0, help="Port to listen on (default: 0 = random free port)")
+    p_ui.add_argument("--no-open", action="store_true", help="Do not automatically open the browser")
 
     p_sync = sub.add_parser(
         "sync",
@@ -7342,9 +8054,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.cmd is None:
         if sys.stdin.isatty() and sys.stdout.isatty():
-            return run_wizard(profiles, dry_run=args.dry_run)
+            return run_wizard(profiles, dry_run=args.dry_run, desk_root=args.desk_root)
         parser.print_help()
         return 0
+
+    if args.cmd in ("ui", "web", "gui"):
+        return cmd_ui(args, profiles)
+    if args.cmd == "tui":
+        return cmd_tui(args, profiles)
+    if args.cmd in ("tree", "graph"):
+        return cmd_tree(args, profiles)
+    if args.cmd in ("reparent", "link"):
+        return cmd_reparent(args, profiles)
 
     if args.cmd in ("new-profile", "new", "create-profile"):
         return cmd_new_profile(args, profiles)
