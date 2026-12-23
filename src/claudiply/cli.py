@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""claudiply — Create Claude profiles and inspect, move, copy, or sync
-Claude Code Desktop sessions across profiles and accounts (macOS, Linux, Windows).
+"""claudiply — Multiply your Claude Code CLI & Desktop profiles and inspect,
+move, copy, sync, import, or resume sessions across profiles and accounts
+(macOS, Linux, Windows).
 
 Run with no arguments for an interactive wizard, or use subcommands:
   claudiply new-profile [name] [base-profile] [--cli-only | --desk] [--standalone]
   claudiply remove-profile [name] [--cli-only | --desk-only] [--keep-data]
   claudiply profiles
-  claudiply list [profile] [--search TEXT]
+  claudiply list [profile] [--cli | --source desktop|cli|all] [--search TEXT]
   claudiply show <session>
-  claudiply move [session] [to-profile] [--from PROFILE] [--dry-run]
-  claudiply copy [session] [to-profile] [--from PROFILE] [--dry-run]
+  claudiply move [session] [to-profile] [--from PROFILE] [--cli] [--to-cli] [--dry-run]
+  claudiply copy [session] [to-profile] [--from PROFILE] [--cli] [--to-cli] [--dry-run]
+  claudiply import-cli [session] [to-profile] [--from PROFILE] [--copy | --move]
+  claudiply resume [session] [--as PROFILE] [--exec | --tmux]
   claudiply sync [profile-a] [profile-b] [--watch] [--dry-run]
   claudiply bridge [list | rewrite | reattach]
   claudiply doctor [--strict]
@@ -38,7 +41,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 ACCOUNT_STRIP_KEYS_SAME_ORG = (
     "bridgeSessionIds",
     "remoteMcpServersConfig",
@@ -521,6 +524,110 @@ def resolve_profile(query: str, profiles: Sequence[DeskProfile]) -> DeskProfile:
     raise SystemExit(f"error: unknown profile '{query}'. Available profiles: {avail}")
 
 
+@dataclass
+class ProfileHandle:
+    """Unified handle for either a Desktop (+CLI) profile or a CLI-only profile."""
+    name: str
+    cli_dir: Path
+    projects_dir: Path
+    account_uuid: Optional[str]
+    org_uuid: Optional[str]
+    email: str
+    cli_launcher: Optional[str]
+    desk: Optional[DeskProfile] = None
+
+    @property
+    def has_desktop(self) -> bool:
+        return self.desk is not None and bool(self.desk.account_uuid)
+
+    @property
+    def is_cli_only(self) -> bool:
+        return self.desk is None
+
+    def label(self) -> str:
+        base = self.desk.label() if self.desk else (
+            f"{self.name} ({self.email})" if self.email
+            else (f"{self.name} ({self.account_uuid[:8]}…)" if self.account_uuid else self.name)
+        )
+        return f"{base} [CLI only]" if self.is_cli_only else base
+
+
+def discover_all_profiles(desk_profiles: Sequence[DeskProfile]) -> List[ProfileHandle]:
+    """Return unified handles for all Desktop and CLI-only profiles."""
+    _, cli_dirs = discover_cli_accounts()
+    handles: List[ProfileHandle] = []
+
+    for dp in desk_profiles:
+        # Prefer the profile's own CLI dir (~/.claude or ~/.claude-<name>) for CLI auth,
+        # falling back to dp.cli_dir when Desktop-only.
+        own_cli_dir = cli_dirs.get(dp.name) or dp.cli_dir
+        proj_dir = (own_cli_dir / "projects") if (own_cli_dir / "projects").exists() else dp.projects_dir
+        handles.append(
+            ProfileHandle(
+                name=dp.name,
+                cli_dir=own_cli_dir,
+                projects_dir=proj_dir,
+                account_uuid=dp.account_uuid,
+                org_uuid=dp.org_uuid,
+                email=dp.email,
+                cli_launcher=_detect_cli_launcher(dp.name),
+                desk=dp,
+            )
+        )
+
+    for cp in discover_cli_only_profiles(desk_profiles):
+        handles.append(
+            ProfileHandle(
+                name=cp.name,
+                cli_dir=cp.cli_dir,
+                projects_dir=cp.projects_dir,
+                account_uuid=cp.account_uuid,
+                org_uuid=cp.org_uuid,
+                email=cp.email,
+                cli_launcher=cp.launcher,
+                desk=None,
+            )
+        )
+
+    return handles
+
+
+def resolve_any_profile(
+    query: str,
+    desk_profiles: Sequence[DeskProfile],
+    all_profiles: Optional[Sequence[ProfileHandle]] = None,
+) -> ProfileHandle:
+    handles = list(all_profiles) if all_profiles is not None else discover_all_profiles(desk_profiles)
+    q = query.strip().lower()
+    q_norm = q
+    for prefix in ("~/.claude-", ".claude-", "claude-desk-", "claude-"):
+        if q_norm.startswith(prefix):
+            q_norm = q_norm[len(prefix):]
+            break
+    if q_norm in ("~/.claude", ".claude", "claude", "claude-desk"):
+        q_norm = "default"
+
+    for h in handles:
+        if h.name == q_norm or (h.desk and h.desk.desk_dir.name.lower() == q):
+            return h
+
+    matches = [
+        h
+        for h in handles
+        if h.name.startswith(q_norm)
+        or (h.email and q in h.email.lower())
+        or (h.account_uuid and h.account_uuid.lower().startswith(q))
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        names = ", ".join(h.name for h in matches)
+        raise SystemExit(f"error: profile '{query}' is ambiguous (matches: {names})")
+
+    avail = ", ".join(h.name for h in handles) or "(none found)"
+    raise SystemExit(f"error: unknown profile '{query}'. Available profiles: {avail}")
+
+
 # ---------------------------------------------------------------------------
 # Session model & discovery
 # ---------------------------------------------------------------------------
@@ -724,6 +831,382 @@ def match_sessions(sessions: Sequence[DeskSession], query: str) -> List[DeskSess
 
 
 # ---------------------------------------------------------------------------
+# Claude Code CLI session discovery (.jsonl transcripts)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CliSession:
+    profile_name: str
+    cli_dir: Path
+    cli_profiles: List[str]
+    cli_session_id: str
+    slug: str
+    jsonl_path: Path
+    subagent_dir: Optional[Path]
+    title: str
+    title_source: str
+    cwd: str
+    origin_cwd: str
+    git_branch: str
+    model: str
+    effort: str
+    permission_mode: str
+    created_at: float
+    last_activity_at: float
+    completed_turns: int
+    last_assistant_uuid: str
+    size_bytes: int
+    desktop_profiles: List[str] = field(default_factory=list)
+    desktop_session_ids: Dict[str, str] = field(default_factory=dict)
+
+    @property
+    def repo_name(self) -> str:
+        path = self.cwd or self.origin_cwd
+        if not path:
+            return self.slug or "-"
+        wt_marker = f"{os.sep}.claude{os.sep}worktrees{os.sep}"
+        if wt_marker in path:
+            base = path.split(wt_marker, 1)[0]
+            return f"{Path(base).name} (wt)"
+        if self.origin_cwd and self.origin_cwd != path and "worktree" in path.lower():
+            return f"{Path(self.origin_cwd).name} (wt)"
+        return Path(path).name or path
+
+
+def _parse_iso_to_ms(val: Any) -> float:
+    if isinstance(val, (int, float)) and val > 0:
+        return float(val) if val > 1e11 else float(val) * 1000.0
+    if not isinstance(val, str) or not val:
+        return 0.0
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(s).timestamp() * 1000.0
+    except Exception:
+        return 0.0
+
+
+def _extract_user_text(rec: Dict[str, Any]) -> str:
+    if rec.get("isMeta") or rec.get("isSidechain") or rec.get("isVisibleInTranscriptOnly") or rec.get("isCompactSummary"):
+        return ""
+    msg = rec.get("message")
+    if not isinstance(msg, dict):
+        return ""
+    content = msg.get("content")
+    text = ""
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "text":
+                t = blk.get("text")
+                if isinstance(t, str) and t.strip():
+                    text = t
+                    break
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return ""
+    skip_prefixes = (
+        "<command-message>",
+        "<command-name>",
+        "<local-command",
+        "<system-reminder>",
+        "<task-notification>",
+        "[Request interrupted",
+    )
+    if any(text.startswith(p) for p in skip_prefixes):
+        return ""
+    return text[:80]
+
+
+def _read_jsonl_sample_lines(path: Path, quick: bool = True) -> List[str]:
+    """Read all lines for small files (or when quick=False), or head+tail 64KB chunks for large files."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if not quick or size <= 131072:
+        try:
+            return path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+    lines: List[str] = []
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(65536).decode("utf-8", errors="replace").splitlines()
+            if len(head) > 1:
+                head = head[:-1]  # last line may be truncated at 64KB boundary
+            lines.extend(head)
+            fh.seek(max(0, size - 65536))
+            tail = fh.read(65536).decode("utf-8", errors="replace").splitlines()
+            if len(tail) > 1:
+                tail = tail[1:]  # first line may be mid-line
+            lines.extend(tail)
+    except OSError:
+        return []
+    return lines
+
+
+def _parse_cli_session_meta(
+    jsonl_path: Path,
+    profile_name: str,
+    cli_dir: Path,
+    cli_profiles: List[str],
+    quick: bool = True,
+    dir_cwd_cache: Optional[Dict[Path, str]] = None,
+) -> CliSession:
+    sid = jsonl_path.stem
+    slug = jsonl_path.parent.name
+    sub_dir = jsonl_path.parent / sid
+    try:
+        st = jsonl_path.stat()
+        size_bytes = st.st_size
+        mtime_ms = st.st_mtime * 1000.0
+        ctime_ms = getattr(st, "st_birthtime", st.st_ctime) * 1000.0
+    except OSError:
+        size_bytes = 0
+        mtime_ms = 0.0
+        ctime_ms = 0.0
+
+    custom_title = ""
+    ai_title = ""
+    summary_title = ""
+    first_user_prompt = ""
+    last_prompt = ""
+    origin_cwd = ""
+    cwd = ""
+    git_branch = ""
+    model = ""
+    effort = ""
+    perm_mode = ""
+    first_ts = 0.0
+    last_ts = 0.0
+    completed_turns = 0
+    last_asst_uuid = ""
+
+    for line in _read_jsonl_sample_lines(jsonl_path, quick=quick):
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            rec = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+
+        rtype = rec.get("type") or ""
+        ts_ms = _parse_iso_to_ms(rec.get("timestamp"))
+        if ts_ms:
+            if not first_ts or ts_ms < first_ts:
+                first_ts = ts_ms
+            if ts_ms > last_ts:
+                last_ts = ts_ms
+
+        rec_cwd = rec.get("cwd")
+        if isinstance(rec_cwd, str) and rec_cwd:
+            if not origin_cwd:
+                origin_cwd = rec_cwd
+            cwd = rec_cwd
+
+        if rtype == "relocated":
+            rc = rec.get("relocatedCwd")
+            if isinstance(rc, str) and rc:
+                cwd = rc
+        elif rtype == "custom-title":
+            ct = rec.get("customTitle")
+            if isinstance(ct, str) and ct.strip():
+                custom_title = ct.strip()
+        elif rtype == "ai-title":
+            at = rec.get("aiTitle")
+            if isinstance(at, str) and at.strip():
+                ai_title = at.strip()
+        elif rtype == "summary":
+            sm = rec.get("summary")
+            if isinstance(sm, str) and sm.strip():
+                summary_title = sm.strip()
+        elif rtype == "last-prompt":
+            lp = rec.get("lastPrompt")
+            if isinstance(lp, str) and lp.strip():
+                last_prompt = re.sub(r"\s+", " ", lp).strip()[:80]
+        elif rtype == "permission-mode":
+            pm = rec.get("permissionMode")
+            if isinstance(pm, str) and pm:
+                perm_mode = pm
+        elif rtype == "user":
+            if not first_user_prompt:
+                u = _extract_user_text(rec)
+                if u:
+                    first_user_prompt = u
+            pm = rec.get("permissionMode")
+            if isinstance(pm, str) and pm:
+                perm_mode = pm
+        elif rtype == "assistant":
+            if not rec.get("isSidechain"):
+                completed_turns += 1
+            au = rec.get("uuid")
+            if isinstance(au, str) and au:
+                last_asst_uuid = au
+            eff = rec.get("effort")
+            if isinstance(eff, str) and eff:
+                effort = eff
+            msg = rec.get("message")
+            if isinstance(msg, dict):
+                mm = msg.get("model")
+                if isinstance(mm, str) and mm:
+                    model = mm
+            if not model:
+                rm = rec.get("requestedModel")
+                if isinstance(rm, str) and rm:
+                    model = rm
+
+        gb = rec.get("gitBranch")
+        if isinstance(gb, str) and gb:
+            git_branch = gb
+
+    if not cwd:
+        parent_dir = jsonl_path.parent
+        cached = dir_cwd_cache.get(parent_dir) if dir_cwd_cache is not None else None
+        if cached is None:
+            bp_data = load_json_safe(parent_dir / "bridge-pointer.json") or {}
+            cached = str(bp_data.get("dir") or "")
+            if not cached:
+                cached = _infer_cwd_from_jsonl(parent_dir)
+            if dir_cwd_cache is not None:
+                dir_cwd_cache[parent_dir] = cached
+        if cached:
+            cwd = cached
+            if not origin_cwd:
+                origin_cwd = cached
+
+    if custom_title:
+        title, title_source = custom_title, "user"
+    elif ai_title:
+        title, title_source = ai_title, "auto"
+    elif summary_title:
+        title, title_source = summary_title, "auto"
+    elif first_user_prompt:
+        title, title_source = first_user_prompt, "auto"
+    elif last_prompt:
+        title, title_source = last_prompt, "auto"
+    elif cwd:
+        title, title_source = Path(cwd).name or "(untitled)", "auto"
+    else:
+        title, title_source = "(untitled)", "auto"
+
+    return CliSession(
+        profile_name=profile_name,
+        cli_dir=cli_dir,
+        cli_profiles=list(cli_profiles),
+        cli_session_id=sid,
+        slug=slug,
+        jsonl_path=jsonl_path,
+        subagent_dir=(sub_dir if sub_dir.is_dir() else None),
+        title=title,
+        title_source=title_source,
+        cwd=cwd,
+        origin_cwd=origin_cwd or cwd,
+        git_branch=git_branch,
+        model=model,
+        effort=effort,
+        permission_mode=perm_mode,
+        created_at=first_ts or ctime_ms or mtime_ms,
+        last_activity_at=last_ts or mtime_ms,
+        completed_turns=completed_turns,
+        last_assistant_uuid=last_asst_uuid,
+        size_bytes=size_bytes,
+    )
+
+
+def discover_cli_sessions(
+    desk_profiles: Sequence[DeskProfile],
+    profile_filter: Optional[ProfileHandle] = None,
+    quick: bool = True,
+) -> List[CliSession]:
+    """Discover Claude Code CLI .jsonl sessions across all profiles (deduplicating shared projects/)."""
+    all_profiles = discover_all_profiles(desk_profiles)
+
+    # Cross-reference Desktop sessions by cliSessionId
+    desk_by_cli_id: Dict[str, List[Tuple[str, str]]] = {}
+    for dp in desk_profiles:
+        if not dp.account_uuid:
+            continue
+        for ds in load_sessions(dp, include_archived=True):
+            if ds.cli_session_id:
+                desk_by_cli_id.setdefault(ds.cli_session_id, []).append((dp.name, ds.session_id))
+
+    # Group handles sharing the same projects/ realpath
+    groups: Dict[str, List[ProfileHandle]] = {}
+    for h in all_profiles:
+        if not h.projects_dir.is_dir():
+            continue
+        rp = os.path.realpath(h.projects_dir)
+        groups.setdefault(rp, []).append(h)
+
+    if profile_filter is not None:
+        if not profile_filter.projects_dir.is_dir():
+            return []
+        target_rp = os.path.realpath(profile_filter.projects_dir)
+        groups = {target_rp: groups.get(target_rp, [profile_filter])}
+
+    sessions: List[CliSession] = []
+    dir_cwd_cache: Dict[Path, str] = {}
+
+    for rp, members in groups.items():
+        member_names = sorted({m.name for m in members})
+        if profile_filter is not None and profile_filter.name in member_names:
+            primary = profile_filter
+        else:
+            # Prefer non-symlinked projects/ owner, else default, else alphabetical
+            owners = [m for m in members if not is_dir_link(m.projects_dir)]
+            pool = owners or members
+            defaults = [m for m in pool if m.name == "default"]
+            primary = defaults[0] if defaults else sorted(pool, key=lambda m: m.name)[0]
+
+        proj_root = Path(rp)
+        for jf in proj_root.glob("*/*.jsonl"):
+            if not jf.is_file() or not UUID_RE.match(jf.stem):
+                continue
+            cs = _parse_cli_session_meta(
+                jf,
+                profile_name=primary.name,
+                cli_dir=primary.cli_dir,
+                cli_profiles=member_names,
+                quick=quick,
+                dir_cwd_cache=dir_cwd_cache,
+            )
+            linked = desk_by_cli_id.get(cs.cli_session_id, [])
+            if linked:
+                cs.desktop_profiles = sorted({pname for pname, _ in linked})
+                cs.desktop_session_ids = {pname: dsid for pname, dsid in linked}
+            sessions.append(cs)
+
+    sessions.sort(key=lambda s: s.last_activity_at, reverse=True)
+    return sessions
+
+
+def match_cli_sessions(sessions: Sequence[CliSession], query: str) -> List[CliSession]:
+    q = query.strip().lower()
+    exact = [s for s in sessions if s.cli_session_id.lower() == q]
+    if exact:
+        return exact
+    prefix = [s for s in sessions if s.cli_session_id.lower().startswith(q)]
+    if prefix:
+        return prefix
+    return [
+        s for s in sessions
+        if q in s.title.lower() or q in s.repo_name.lower() or q in s.cwd.lower() or q in s.slug.lower()
+    ]
+
+
+def find_running_cli_pids(cli_session_id: str) -> List[int]:
+    if not cli_session_id:
+        return []
+    return [pid for pid, cmd in _list_claude_processes() if cli_session_id in cmd]
+
+
+# ---------------------------------------------------------------------------
 # Transfer planning & execution (move / copy)
 # ---------------------------------------------------------------------------
 
@@ -811,9 +1294,16 @@ def _rewrite_path_strings(obj: Any, old_sub: str, new_sub: str) -> Any:
     return obj
 
 
-def _copy_jsonl_rewriting_session_id(src_file: Path, dst_file: Path, old_id: str, new_id: str) -> None:
+def _copy_jsonl_rewriting_session_id(
+    src_file: Path,
+    dst_file: Path,
+    old_id: str,
+    new_id: str,
+    strip_bridge_sessions: bool = False,
+) -> None:
     dst_file.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".jsonl", dir=str(dst_file.parent))
+    rewrite_id = bool(old_id and new_id and old_id != new_id)
     try:
         with open(src_file, encoding="utf-8", errors="replace") as fin, os.fdopen(
             fd, "w", encoding="utf-8"
@@ -825,10 +1315,13 @@ def _copy_jsonl_rewriting_session_id(src_file: Path, dst_file: Path, old_id: str
                     continue
                 try:
                     rec = json.loads(stripped)
-                    if isinstance(rec, dict) and rec.get("sessionId") == old_id:
-                        rec["sessionId"] = new_id
-                        fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                        continue
+                    if isinstance(rec, dict):
+                        if strip_bridge_sessions and rec.get("type") == "bridge-session":
+                            continue
+                        if rewrite_id and rec.get("sessionId") == old_id:
+                            rec["sessionId"] = new_id
+                            fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                            continue
                 except Exception:
                     pass
                 fout.write(line)
@@ -845,7 +1338,25 @@ def _copy_jsonl_rewriting_session_id(src_file: Path, dst_file: Path, old_id: str
         raise
 
 
-def _copy_subagent_dir(src_dir: Path, dst_dir: Path, old_id: str, new_id: str) -> None:
+def _copy_or_clean_jsonl(
+    src_file: Path,
+    dst_file: Path,
+    strip_bridge_sessions: bool = False,
+) -> None:
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    if not strip_bridge_sessions:
+        shutil.copy2(src_file, dst_file)
+        return
+    _copy_jsonl_rewriting_session_id(src_file, dst_file, "", "", strip_bridge_sessions=True)
+
+
+def _copy_subagent_dir(
+    src_dir: Path,
+    dst_dir: Path,
+    old_id: str,
+    new_id: str,
+    strip_bridge_sessions: bool = False,
+) -> None:
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -857,7 +1368,9 @@ def _copy_subagent_dir(src_dir: Path, dst_dir: Path, old_id: str, new_id: str) -
             src_f = Path(root) / fn
             dst_f = target_root / fn
             if fn.endswith(".jsonl"):
-                _copy_jsonl_rewriting_session_id(src_f, dst_f, old_id, new_id)
+                _copy_jsonl_rewriting_session_id(
+                    src_f, dst_f, old_id, new_id, strip_bridge_sessions=strip_bridge_sessions
+                )
             else:
                 shutil.copy2(src_f, dst_f)
 
@@ -972,10 +1485,15 @@ def execute_plan(plan: TransferPlan, force: bool = False) -> None:
     if plan.transcript:
         slug, src_jsonl, src_sub = plan.transcript
         dst_proj_slug = plan.dst.projects_dir / slug
+        cross_account = bool(plan.src.account_uuid != plan.dst.account_uuid)
         if plan.mode == "copy":
             dst_jsonl = dst_proj_slug / f"{plan.new_cli_session_id}.jsonl"
             _copy_jsonl_rewriting_session_id(
-                src_jsonl, dst_jsonl, s.cli_session_id, plan.new_cli_session_id
+                src_jsonl,
+                dst_jsonl,
+                s.cli_session_id,
+                plan.new_cli_session_id,
+                strip_bridge_sessions=True,
             )
             if src_sub:
                 _copy_subagent_dir(
@@ -983,11 +1501,12 @@ def execute_plan(plan: TransferPlan, force: bool = False) -> None:
                     dst_proj_slug / plan.new_cli_session_id,
                     s.cli_session_id,
                     plan.new_cli_session_id,
+                    strip_bridge_sessions=True,
                 )
         elif not plan.shared_projects_dir:
             dst_proj_slug.mkdir(parents=True, exist_ok=True)
             dst_jsonl = dst_proj_slug / src_jsonl.name
-            shutil.copy2(src_jsonl, dst_jsonl)
+            _copy_or_clean_jsonl(src_jsonl, dst_jsonl, strip_bridge_sessions=cross_account)
             if src_sub:
                 dst_sub = dst_proj_slug / src_sub.name
                 if dst_sub.exists():
@@ -1046,6 +1565,612 @@ def execute_plan(plan: TransferPlan, force: bool = False) -> None:
                 src_jsonl.unlink()
             if src_sub and src_sub.exists():
                 shutil.rmtree(src_sub)
+
+
+# ---------------------------------------------------------------------------
+# Universal CLI <-> Desktop and CLI <-> CLI transfer plans & resume helpers
+# ---------------------------------------------------------------------------
+
+def build_desktop_session_payload(
+    cli_sess: CliSession,
+    new_session_id: str,
+    new_cli_session_id: str,
+    title_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Synthesize a Claude Desktop `local_*.json` record from a CLI .jsonl session."""
+    now_ms = int(time.time() * 1000)
+    created_ms = int(cli_sess.created_at) if cli_sess.created_at else now_ms
+    last_act_ms = int(cli_sess.last_activity_at) if cli_sess.last_activity_at else created_ms
+    cwd = cli_sess.cwd
+    origin_cwd = cli_sess.origin_cwd or cwd
+    title = (title_override or cli_sess.title or "(untitled)").strip()
+    title_source = "user" if title_override else (cli_sess.title_source or "auto")
+    perm = cli_sess.permission_mode if cli_sess.permission_mode in ("default", "acceptEdits", "auto") else "default"
+
+    payload: Dict[str, Any] = {
+        "recordKind": "ccd",
+        "sessionId": new_session_id,
+        "cliSessionId": new_cli_session_id,
+        "cwd": cwd,
+        "originCwd": origin_cwd,
+        "createdAt": created_ms,
+        "lastActivityAt": last_act_ms,
+        "lastFocusedAt": last_act_ms,
+        "model": cli_sess.model,
+        "effort": cli_sess.effort or "medium",
+        "isArchived": False,
+        "title": title,
+        "titleSource": title_source,
+        "permissionMode": perm,
+        "completedTurns": cli_sess.completed_turns,
+        "enabledMcpTools": {},
+        "remoteMcpServersConfig": [],
+        "chromePermissionMode": "default",
+        "usedBeforeMcpScan": False,
+        "interruptedAwaitingPerson": None,
+        "steeredByRemoteClient": None,
+        "alwaysAllowedReasons": [],
+        "sessionPermissionUpdates": [],
+        "classifierSummaryEnabled": True,
+        "spawnSeed": {},
+    }
+    if cli_sess.git_branch:
+        payload["branch"] = cli_sess.git_branch
+    if cli_sess.last_assistant_uuid:
+        payload["lastAssistantUuid"] = cli_sess.last_assistant_uuid
+        payload["lastAssistantCliSessionId"] = new_cli_session_id
+    if cwd:
+        real_cwd = os.path.realpath(cwd) if Path(cwd).exists() else cwd
+        fp: Dict[str, str] = {"cwd": cwd, "realPath": real_cwd}
+        if origin_cwd and origin_cwd != cwd:
+            fp["origin"] = origin_cwd
+        payload["folderPlace"] = fp
+    return payload
+
+
+def _format_cli_resume_command(
+    cli_session_id: str,
+    cwd: str,
+    target: ProfileHandle,
+    os_name: str,
+) -> Tuple[str, List[str], Dict[str, str]]:
+    """Return (display_command, argv, env_override) for resuming a session in Claude Code CLI."""
+    argv = ["claude", "--resume", cli_session_id]
+    env_override: Dict[str, str] = {"CLAUDE_CONFIG_DIR": str(target.cli_dir)}
+    cwd_str = cwd or "<repo-dir>"
+
+    if os_name == "windows":
+        if target.cli_launcher and target.name != "default":
+            cmd_str = f'cd /d "{cwd_str}" && {target.cli_launcher} --resume {cli_session_id}'
+        elif target.name == "default" and os.path.realpath(target.cli_dir) == os.path.realpath(Path.home() / ".claude"):
+            cmd_str = f'cd /d "{cwd_str}" && claude --resume {cli_session_id}'
+        else:
+            cmd_str = f'cd /d "{cwd_str}" && set "CLAUDE_CONFIG_DIR={target.cli_dir}" && claude --resume {cli_session_id}'
+        return cmd_str, argv, env_override
+
+    if target.cli_launcher and target.name != "default":
+        cmd_str = f"cd {shlex.quote(cwd_str)} && {shlex.quote(target.cli_launcher)} --resume {shlex.quote(cli_session_id)}"
+    elif target.name == "default" and os.path.realpath(target.cli_dir) == os.path.realpath(Path.home() / ".claude"):
+        cmd_str = f"cd {shlex.quote(cwd_str)} && claude --resume {shlex.quote(cli_session_id)}"
+    else:
+        cli_expr = short_path(str(target.cli_dir))
+        cli_q = shlex.quote(cli_expr) if " " in cli_expr else cli_expr
+        cmd_str = f"cd {shlex.quote(cwd_str)} && CLAUDE_CONFIG_DIR={cli_q} claude --resume {shlex.quote(cli_session_id)}"
+    return cmd_str, argv, env_override
+
+
+@dataclass
+class CliToDeskPlan:
+    mode: str  # "link", "move", or "copy"
+    session: CliSession
+    src: ProfileHandle
+    dst: DeskProfile
+    new_session_id: str
+    new_cli_session_id: str
+    shared_projects_dir: bool
+    cross_account: bool
+    existing_desk_sid: Optional[str]
+    dst_jsonl_exists: bool
+    running_pids: List[int]
+    title_override: Optional[str] = None
+
+
+def build_cli_to_desk_plan(
+    mode: str,
+    session: CliSession,
+    src: ProfileHandle,
+    dst: DeskProfile,
+    title_override: Optional[str] = None,
+) -> CliToDeskPlan:
+    if not dst.sessions_dir:
+        raise SystemExit(
+            f"error: destination profile '{dst.name}' is not signed into Claude Desktop yet "
+            f"(no accountUuid/orgUuid found). Launch it once and sign in, then try again."
+        )
+
+    # Refresh full metadata for accurate turn count / title / cwd
+    full_sess = _parse_cli_session_meta(
+        session.jsonl_path,
+        profile_name=session.profile_name,
+        cli_dir=session.cli_dir,
+        cli_profiles=session.cli_profiles,
+        quick=False,
+    )
+    full_sess.desktop_profiles = list(session.desktop_profiles)
+    full_sess.desktop_session_ids = dict(session.desktop_session_ids)
+
+    shared_pdir = (
+        src.projects_dir.exists()
+        and dst.projects_dir.exists()
+        and os.path.realpath(src.projects_dir) == os.path.realpath(dst.projects_dir)
+    )
+    cross_account = bool(src.account_uuid and dst.account_uuid and src.account_uuid != dst.account_uuid)
+
+    new_sid = f"local_{uuid.uuid4()}"
+    new_cli_sid = str(uuid.uuid4()) if mode == "copy" else full_sess.cli_session_id
+
+    existing_desk_sid: Optional[str] = None
+    if mode != "copy":
+        for ds in load_sessions(dst, include_archived=True):
+            if ds.cli_session_id == new_cli_sid:
+                existing_desk_sid = ds.session_id
+                break
+
+    dst_jsonl = dst.projects_dir / full_sess.slug / f"{new_cli_sid}.jsonl"
+    dst_jsonl_exists = (not shared_pdir) and dst_jsonl.exists()
+    pids = find_running_cli_pids(full_sess.cli_session_id)
+
+    return CliToDeskPlan(
+        mode=mode,
+        session=full_sess,
+        src=src,
+        dst=dst,
+        new_session_id=new_sid,
+        new_cli_session_id=new_cli_sid,
+        shared_projects_dir=shared_pdir,
+        cross_account=cross_account,
+        existing_desk_sid=existing_desk_sid,
+        dst_jsonl_exists=dst_jsonl_exists,
+        running_pids=pids,
+        title_override=title_override,
+    )
+
+
+def print_cli_to_desk_plan(plans: Sequence[CliToDeskPlan]) -> None:
+    mode = plans[0].mode
+    verb = {"link": "IMPORT CLI -> DESKTOP", "move": "MOVE CLI -> DESKTOP", "copy": "COPY CLI -> DESKTOP"}[mode]
+    plural = "session" if len(plans) == 1 else "sessions"
+    print(f"\n{ST.bold(f'Plan: {verb} ({len(plans)} {plural})')}")
+    print(f"  From : {ST.cyan(plans[0].src.label())} (CLI)")
+    print(f"  To   : {ST.cyan(plans[0].dst.label())} (Desktop)")
+
+    for i, plan in enumerate(plans, 1):
+        s = plan.session
+        prefix = f"\n  [{i}] " if len(plans) > 1 else "\n  "
+        title_disp = plan.title_override or s.title
+        print(f"{prefix}{ST.bold(title_disp)}  {ST.dim(s.cli_session_id)}")
+        if s.cwd:
+            print(f"      Repo       : {short_path(s.cwd)}")
+        dst_sdir = plan.dst.sessions_dir
+        assert dst_sdir is not None
+        print(f"      Desktop    : create {plan.new_session_id}.json -> {short_path(str(dst_sdir))}")
+
+        size_str = human_bytes(s.size_bytes)
+        extra = " + subagents" if s.subagent_dir else ""
+        if plan.mode == "copy":
+            print(
+                f"      Transcript : clone as {plan.new_cli_session_id}.jsonl{extra} ({size_str}) "
+                f"-> {short_path(str(plan.dst.projects_dir / s.slug))}"
+            )
+        elif plan.shared_projects_dir:
+            print(f"      Transcript : {ST.green('link in place')} (shared projects/, {size_str})")
+        elif plan.mode == "move":
+            print(
+                f"      Transcript : move {s.cli_session_id}.jsonl{extra} ({size_str}) "
+                f"-> {short_path(str(plan.dst.projects_dir / s.slug))}"
+            )
+        else:
+            print(
+                f"      Transcript : copy {s.cli_session_id}.jsonl{extra} ({size_str}) "
+                f"-> {short_path(str(plan.dst.projects_dir / s.slug))}"
+            )
+
+        if (plan.mode == "copy" or (plan.cross_account and not plan.shared_projects_dir)):
+            print("      Cleanup    : strip account-bound bridge-session records from transferred transcript")
+
+        if plan.existing_desk_sid:
+            print(
+                f"      {ST.yellow(f'Conflict   : destination Desktop already has {plan.existing_desk_sid} for this CLI session (use --copy or --force)')}"
+            )
+        if plan.dst_jsonl_exists:
+            print(
+                f"      {ST.yellow(f'Conflict   : destination projects/ already contains {plan.new_cli_session_id}.jsonl (use --copy or --force)')}"
+            )
+        if plan.mode == "move" and not plan.shared_projects_dir and s.desktop_profiles:
+            print(
+                f"      {ST.yellow('Note       : currently linked in Desktop profile(s): ' + ', '.join(s.desktop_profiles) + ' (moving transcript detaches them)')}"
+            )
+        if plan.running_pids:
+            pids_str = ", ".join(str(p) for p in plan.running_pids)
+            if plan.mode == "move" and not plan.shared_projects_dir:
+                print(f"      {ST.red(f'WARNING    : session appears active in running Claude PID(s) {pids_str}!')}")
+            else:
+                print(f"      {ST.yellow(f'Note       : session appears active in PID(s) {pids_str}')}")
+
+
+def execute_cli_to_desk_plan(plan: CliToDeskPlan, force: bool = False) -> Path:
+    s = plan.session
+    dst_sdir = plan.dst.sessions_dir
+    assert dst_sdir is not None
+
+    if plan.running_pids and plan.mode == "move" and not plan.shared_projects_dir and not force:
+        pids_str = ", ".join(str(p) for p in plan.running_pids)
+        raise SystemExit(
+            f"error: refusing to move active CLI session '{s.title}' (running Claude PID {pids_str}).\n"
+            f"Stop the session first, use --copy, or pass --force."
+        )
+    if plan.existing_desk_sid and not force:
+        raise SystemExit(
+            f"error: Desktop profile '{plan.dst.name}' already has session {plan.existing_desk_sid} "
+            f"pointing to {s.cli_session_id} (pass --copy to clone independently, or --force to create another entry)."
+        )
+    if plan.dst_jsonl_exists and not force:
+        raise SystemExit(
+            f"error: destination already contains {plan.new_cli_session_id}.jsonl (pass --copy or --force)."
+        )
+
+    dst_proj_slug = plan.dst.projects_dir / s.slug
+    if plan.mode == "copy":
+        dst_jsonl = dst_proj_slug / f"{plan.new_cli_session_id}.jsonl"
+        _copy_jsonl_rewriting_session_id(
+            s.jsonl_path, dst_jsonl, s.cli_session_id, plan.new_cli_session_id, strip_bridge_sessions=True
+        )
+        if s.subagent_dir:
+            _copy_subagent_dir(
+                s.subagent_dir,
+                dst_proj_slug / plan.new_cli_session_id,
+                s.cli_session_id,
+                plan.new_cli_session_id,
+                strip_bridge_sessions=True,
+            )
+    elif not plan.shared_projects_dir:
+        dst_proj_slug.mkdir(parents=True, exist_ok=True)
+        dst_jsonl = dst_proj_slug / s.jsonl_path.name
+        _copy_or_clean_jsonl(s.jsonl_path, dst_jsonl, strip_bridge_sessions=plan.cross_account)
+        if s.subagent_dir:
+            dst_sub = dst_proj_slug / s.subagent_dir.name
+            if dst_sub.exists():
+                shutil.rmtree(dst_sub)
+            shutil.copytree(s.subagent_dir, dst_sub)
+
+    payload = build_desktop_session_payload(
+        s, plan.new_session_id, plan.new_cli_session_id, title_override=plan.title_override
+    )
+    dst_sdir.mkdir(parents=True, exist_ok=True)
+    dst_json_path = dst_sdir / f"{plan.new_session_id}.json"
+    tombstone = dst_sdir / f"deleted_{plan.new_session_id.removeprefix('local_')}"
+    if tombstone.exists():
+        try:
+            tombstone.unlink()
+        except OSError:
+            pass
+    atomic_write_json(dst_json_path, payload, indent=None, mode=0o600)
+
+    if plan.mode == "move" and not plan.shared_projects_dir:
+        if s.jsonl_path.exists():
+            s.jsonl_path.unlink()
+        if s.subagent_dir and s.subagent_dir.exists():
+            shutil.rmtree(s.subagent_dir)
+
+    return dst_json_path
+
+
+@dataclass
+class DeskToCliPlan:
+    mode: str  # "move" or "copy"
+    session: DeskSession
+    src: DeskProfile
+    dst: ProfileHandle
+    new_cli_session_id: str
+    shared_projects_dir: bool
+    cross_account: bool
+    transcript: Optional[Tuple[str, Path, Optional[Path]]]
+    has_side_notes: bool
+    worktree_leases: Dict[str, Any]
+    dst_jsonl_exists: bool
+    running_pids: List[int]
+
+
+def build_desk_to_cli_plan(mode: str, session: DeskSession, dst: ProfileHandle) -> DeskToCliPlan:
+    src = session.profile
+    transcript = find_cli_transcript(src.projects_dir, session.cli_session_id)
+    if not transcript:
+        raise SystemExit(
+            f"error: Desktop session '{session.title}' ({session.session_id}) has no local CLI transcript "
+            f"(.jsonl) to transfer."
+        )
+    slug, _, _ = transcript
+    shared_pdir = (
+        src.projects_dir.exists()
+        and dst.projects_dir.exists()
+        and os.path.realpath(src.projects_dir) == os.path.realpath(dst.projects_dir)
+    )
+    cross_account = bool(src.account_uuid and dst.account_uuid and src.account_uuid != dst.account_uuid)
+    new_cli_sid = str(uuid.uuid4()) if mode == "copy" else session.cli_session_id
+    dst_jsonl = dst.projects_dir / slug / f"{new_cli_sid}.jsonl"
+    dst_jsonl_exists = (not shared_pdir) and (mode == "move") and dst_jsonl.exists()
+
+    return DeskToCliPlan(
+        mode=mode,
+        session=session,
+        src=src,
+        dst=dst,
+        new_cli_session_id=new_cli_sid,
+        shared_projects_dir=shared_pdir,
+        cross_account=cross_account,
+        transcript=transcript,
+        has_side_notes=session.has_side_notes,
+        worktree_leases=find_worktree_leases(src, session.session_id),
+        dst_jsonl_exists=dst_jsonl_exists,
+        running_pids=find_running_pids(session),
+    )
+
+
+def print_desk_to_cli_plan(plans: Sequence[DeskToCliPlan]) -> None:
+    mode = plans[0].mode
+    verb = "MOVE DESKTOP -> CLI" if mode == "move" else "COPY DESKTOP -> CLI"
+    plural = "session" if len(plans) == 1 else "sessions"
+    print(f"\n{ST.bold(f'Plan: {verb} ({len(plans)} {plural})')}")
+    print(f"  From : {ST.cyan(plans[0].src.label())} (Desktop)")
+    print(f"  To   : {ST.cyan(plans[0].dst.label())} (CLI)")
+
+    for i, plan in enumerate(plans, 1):
+        s = plan.session
+        assert plan.transcript is not None
+        slug, src_jsonl, src_sub = plan.transcript
+        size_str = human_bytes(src_jsonl.stat().st_size)
+        extra = " + subagents" if src_sub else ""
+        prefix = f"\n  [{i}] " if len(plans) > 1 else "\n  "
+        print(f"{prefix}{ST.bold(s.title)}  {ST.dim(s.session_id)}")
+        if s.cwd:
+            print(f"      Repo       : {short_path(s.cwd)}")
+
+        if plan.mode == "copy":
+            print(
+                f"      Transcript : clone as {plan.new_cli_session_id}.jsonl{extra} ({size_str}) "
+                f"-> {short_path(str(plan.dst.projects_dir / slug))}"
+            )
+            print("      Desktop    : keep original Desktop session untouched")
+        else:
+            if plan.shared_projects_dir:
+                print(f"      Transcript : {ST.green('already shared')} ({slug}, {size_str})")
+            else:
+                print(
+                    f"      Transcript : move {s.cli_session_id}.jsonl{extra} ({size_str}) "
+                    f"-> {short_path(str(plan.dst.projects_dir / slug))}"
+                )
+            print(f"      Desktop    : remove {s.session_id}.json from {plan.src.name}")
+            if plan.has_side_notes:
+                print(f"      Side notes : remove side-session-notes/{s.session_id}")
+            if plan.worktree_leases:
+                print(f"      Worktree   : release lease ({', '.join(plan.worktree_leases.keys())})")
+
+        if plan.mode == "copy" or (plan.cross_account and not plan.shared_projects_dir):
+            print("      Cleanup    : strip account-bound bridge-session records")
+        if plan.dst_jsonl_exists:
+            print(
+                f"      {ST.yellow(f'Conflict   : destination already has {plan.new_cli_session_id}.jsonl (requires --force)')}"
+            )
+        if plan.running_pids:
+            pids_str = ", ".join(str(p) for p in plan.running_pids)
+            if plan.mode == "move":
+                print(f"      {ST.red(f'WARNING    : session appears active in running Claude PID(s) {pids_str}!')}")
+            else:
+                print(f"      {ST.yellow(f'Note       : session appears active in PID(s) {pids_str}; copy is a snapshot')}")
+
+
+def execute_desk_to_cli_plan(plan: DeskToCliPlan, force: bool = False) -> None:
+    s = plan.session
+    assert plan.transcript is not None
+    slug, src_jsonl, src_sub = plan.transcript
+
+    if plan.running_pids and plan.mode == "move" and not force:
+        pids_str = ", ".join(str(p) for p in plan.running_pids)
+        raise SystemExit(
+            f"error: refusing to move active session '{s.title}' (running Claude PID {pids_str}).\n"
+            f"Close or stop the session first, or pass --force."
+        )
+    if plan.dst_jsonl_exists and not force:
+        raise SystemExit(
+            f"error: destination already contains {plan.new_cli_session_id}.jsonl (pass --force to overwrite)."
+        )
+
+    dst_proj_slug = plan.dst.projects_dir / slug
+    if plan.mode == "copy":
+        dst_jsonl = dst_proj_slug / f"{plan.new_cli_session_id}.jsonl"
+        _copy_jsonl_rewriting_session_id(
+            src_jsonl, dst_jsonl, s.cli_session_id, plan.new_cli_session_id, strip_bridge_sessions=True
+        )
+        if src_sub:
+            _copy_subagent_dir(
+                src_sub,
+                dst_proj_slug / plan.new_cli_session_id,
+                s.cli_session_id,
+                plan.new_cli_session_id,
+                strip_bridge_sessions=True,
+            )
+        return
+
+    # move mode
+    if not plan.shared_projects_dir:
+        dst_proj_slug.mkdir(parents=True, exist_ok=True)
+        dst_jsonl = dst_proj_slug / src_jsonl.name
+        _copy_or_clean_jsonl(src_jsonl, dst_jsonl, strip_bridge_sessions=plan.cross_account)
+        if src_sub:
+            dst_sub = dst_proj_slug / src_sub.name
+            if dst_sub.exists():
+                shutil.rmtree(dst_sub)
+            shutil.copytree(src_sub, dst_sub)
+
+    if plan.worktree_leases:
+        src_wt_data = load_json_safe(plan.src.worktrees_file) or {}
+        src_wts = src_wt_data.get("worktrees")
+        if isinstance(src_wts, dict):
+            for wt_name in plan.worktree_leases:
+                src_wts.pop(wt_name, None)
+            atomic_write_json(plan.src.worktrees_file, src_wt_data, indent="\t", mode=0o600)
+
+    if s.json_path.exists():
+        s.json_path.unlink()
+    if plan.has_side_notes:
+        src_notes = plan.src.side_notes_dir / s.session_id
+        if src_notes.exists():
+            shutil.rmtree(src_notes)
+    if not plan.shared_projects_dir:
+        if src_jsonl.exists():
+            src_jsonl.unlink()
+        if src_sub and src_sub.exists():
+            shutil.rmtree(src_sub)
+
+
+@dataclass
+class CliToCliPlan:
+    mode: str  # "move" or "copy"
+    session: CliSession
+    src: ProfileHandle
+    dst: ProfileHandle
+    new_cli_session_id: str
+    shared_projects_dir: bool
+    cross_account: bool
+    dst_jsonl_exists: bool
+    running_pids: List[int]
+
+
+def build_cli_to_cli_plan(
+    mode: str, session: CliSession, src: ProfileHandle, dst: ProfileHandle
+) -> CliToCliPlan:
+    shared_pdir = (
+        src.projects_dir.exists()
+        and dst.projects_dir.exists()
+        and os.path.realpath(src.projects_dir) == os.path.realpath(dst.projects_dir)
+    )
+    cross_account = bool(src.account_uuid and dst.account_uuid and src.account_uuid != dst.account_uuid)
+    new_cli_sid = str(uuid.uuid4()) if mode == "copy" else session.cli_session_id
+    dst_jsonl = dst.projects_dir / session.slug / f"{new_cli_sid}.jsonl"
+    dst_jsonl_exists = (not shared_pdir) and (mode == "move") and dst_jsonl.exists()
+
+    return CliToCliPlan(
+        mode=mode,
+        session=session,
+        src=src,
+        dst=dst,
+        new_cli_session_id=new_cli_sid,
+        shared_projects_dir=shared_pdir,
+        cross_account=cross_account,
+        dst_jsonl_exists=dst_jsonl_exists,
+        running_pids=find_running_cli_pids(session.cli_session_id),
+    )
+
+
+def print_cli_to_cli_plan(plans: Sequence[CliToCliPlan]) -> None:
+    mode = plans[0].mode
+    verb = "MOVE CLI -> CLI" if mode == "move" else "COPY CLI -> CLI"
+    plural = "session" if len(plans) == 1 else "sessions"
+    print(f"\n{ST.bold(f'Plan: {verb} ({len(plans)} {plural})')}")
+    print(f"  From : {ST.cyan(plans[0].src.label())} (CLI)")
+    print(f"  To   : {ST.cyan(plans[0].dst.label())} (CLI)")
+
+    for i, plan in enumerate(plans, 1):
+        s = plan.session
+        size_str = human_bytes(s.size_bytes)
+        extra = " + subagents" if s.subagent_dir else ""
+        prefix = f"\n  [{i}] " if len(plans) > 1 else "\n  "
+        print(f"{prefix}{ST.bold(s.title)}  {ST.dim(s.cli_session_id)}")
+        if s.cwd:
+            print(f"      Repo       : {short_path(s.cwd)}")
+
+        if plan.mode == "move" and plan.shared_projects_dir:
+            print(
+                f"      {ST.yellow('Note       : Source and destination already share projects/ — no move needed!')}"
+            )
+            print(
+                f"      {ST.dim(f'             Resume directly via: claudiply resume {s.cli_session_id[:8]} --as {plan.dst.name} --exec')}"
+            )
+            continue
+
+        if plan.mode == "copy":
+            print(
+                f"      Transcript : clone as {plan.new_cli_session_id}.jsonl{extra} ({size_str}) "
+                f"-> {short_path(str(plan.dst.projects_dir / s.slug))}"
+            )
+        else:
+            print(
+                f"      Transcript : move {s.cli_session_id}.jsonl{extra} ({size_str}) "
+                f"-> {short_path(str(plan.dst.projects_dir / s.slug))}"
+            )
+
+        if plan.mode == "copy" or plan.cross_account:
+            print("      Cleanup    : strip account-bound bridge-session records")
+        if plan.mode == "move" and s.desktop_profiles:
+            print(
+                f"      {ST.yellow('Note       : currently linked in Desktop profile(s): ' + ', '.join(s.desktop_profiles) + ' (moving transcript detaches them)')}"
+            )
+        if plan.dst_jsonl_exists:
+            print(
+                f"      {ST.yellow(f'Conflict   : destination already has {plan.new_cli_session_id}.jsonl (requires --force)')}"
+            )
+        if plan.running_pids:
+            pids_str = ", ".join(str(p) for p in plan.running_pids)
+            if plan.mode == "move":
+                print(f"      {ST.red(f'WARNING    : session appears active in running Claude PID(s) {pids_str}!')}")
+            else:
+                print(f"      {ST.yellow(f'Note       : session appears active in PID(s) {pids_str}; copy is a snapshot')}")
+
+
+def execute_cli_to_cli_plan(plan: CliToCliPlan, force: bool = False) -> None:
+    s = plan.session
+    if plan.mode == "move" and plan.shared_projects_dir:
+        return
+    if plan.running_pids and plan.mode == "move" and not force:
+        pids_str = ", ".join(str(p) for p in plan.running_pids)
+        raise SystemExit(
+            f"error: refusing to move active CLI session '{s.title}' (running Claude PID {pids_str}).\n"
+            f"Stop the session first, or pass --force."
+        )
+    if plan.dst_jsonl_exists and not force:
+        raise SystemExit(
+            f"error: destination already contains {plan.new_cli_session_id}.jsonl (pass --force to overwrite)."
+        )
+
+    dst_proj_slug = plan.dst.projects_dir / s.slug
+    if plan.mode == "copy":
+        dst_jsonl = dst_proj_slug / f"{plan.new_cli_session_id}.jsonl"
+        _copy_jsonl_rewriting_session_id(
+            s.jsonl_path, dst_jsonl, s.cli_session_id, plan.new_cli_session_id, strip_bridge_sessions=True
+        )
+        if s.subagent_dir:
+            _copy_subagent_dir(
+                s.subagent_dir,
+                dst_proj_slug / plan.new_cli_session_id,
+                s.cli_session_id,
+                plan.new_cli_session_id,
+                strip_bridge_sessions=True,
+            )
+        return
+
+    dst_proj_slug.mkdir(parents=True, exist_ok=True)
+    dst_jsonl = dst_proj_slug / s.jsonl_path.name
+    _copy_or_clean_jsonl(s.jsonl_path, dst_jsonl, strip_bridge_sessions=plan.cross_account)
+    if s.subagent_dir:
+        dst_sub = dst_proj_slug / s.subagent_dir.name
+        if dst_sub.exists():
+            shutil.rmtree(dst_sub)
+        shutil.copytree(s.subagent_dir, dst_sub)
+
+    if s.jsonl_path.exists():
+        s.jsonl_path.unlink()
+    if s.subagent_dir and s.subagent_dir.exists():
+        shutil.rmtree(s.subagent_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -1209,6 +2334,191 @@ def prompt_profile(prompt_text: str, profiles: Sequence[DeskProfile], exclude: O
         print(ST.yellow("  Please enter a valid number or profile name."))
 
 
+def render_cli_sessions_table(
+    sessions: Sequence[CliSession],
+    show_profile: bool = False,
+    numbered: bool = False,
+    offset: int = 0,
+) -> None:
+    if not sessions:
+        print(ST.dim("  (no matching CLI sessions)"))
+        return
+
+    w = term_width()
+    num_w = 4 if numbered else 0
+    prof_w = 10 if show_profile else 0
+    id_w = 9
+    repo_w = 18
+    age_w = 9
+    fixed = 2 + num_w + prof_w + id_w + repo_w + age_w + 14
+    title_w = max(20, min(50, w - fixed))
+
+    parts = []
+    if numbered:
+        parts.append(f"{'#':>3}")
+    if show_profile:
+        parts.append(f"{'Profile':<9}")
+    parts.append(f"{'CLI ID':<8}")
+    parts.append(f"{'Title':<{title_w}}")
+    parts.append(f"{'Repo':<{repo_w}}")
+    parts.append(f"{'Updated':<{age_w}}")
+    print(ST.dim("  " + " ".join(parts)))
+    print(ST.dim("  " + "-" * min(w - 2, sum([num_w, prof_w, id_w, title_w, repo_w, age_w, 10]))))
+
+    for idx, s in enumerate(sessions, start=offset + 1):
+        short_id = s.cli_session_id[:8]
+        badges: List[str] = []
+        if s.desktop_profiles:
+            badges.append("desk:" + ",".join(s.desktop_profiles))
+        else:
+            badges.append("cli-only")
+        if s.subagent_dir:
+            badges.append("sub")
+        badge_str = " " + (ST.dim(f"[{'; '.join(badges)}]") if s.desktop_profiles else ST.green(f"[{'; '.join(badges)}]"))
+
+        row = []
+        if numbered:
+            row.append(ST.bold(f"{idx:>3}"))
+        if show_profile:
+            row.append(ST.cyan(f"{trunc(s.profile_name, 9):<9}"))
+        row.append(ST.dim(f"{short_id:<8}"))
+        row.append(f"{trunc(s.title, title_w):<{title_w}}")
+        row.append(f"{trunc(s.repo_name, repo_w):<{repo_w}}")
+        row.append(f"{human_age(s.last_activity_at):<{age_w}}")
+        print("  " + " ".join(row) + badge_str)
+
+
+def prompt_any_profile(
+    prompt_text: str,
+    all_profiles: Sequence[ProfileHandle],
+    exclude: Optional[str] = None,
+    require_desktop: bool = False,
+) -> ProfileHandle:
+    choices = [
+        h for h in all_profiles
+        if h.name != exclude and (h.has_desktop if require_desktop else True)
+    ]
+    if not choices:
+        if require_desktop:
+            raise SystemExit("error: no signed-in Claude Desktop profiles found.")
+        raise SystemExit("error: no Claude profiles found.")
+    if len(choices) == 1:
+        print(f"{prompt_text}: {ST.cyan(choices[0].label())} {ST.dim('(only matching profile)')}")
+        return choices[0]
+
+    print(f"\n{ST.bold(prompt_text)}")
+    for i, h in enumerate(choices, 1):
+        kind_tag = "CLI + Desktop" if (h.desk and h.cli_dir.is_dir()) else ("Desktop only" if h.desk else "CLI only")
+        acct = h.email or ((h.account_uuid or "")[:8] + "…" if h.account_uuid else "")
+        extra_bits: List[str] = [kind_tag]
+        if h.desk and h.desk.account_uuid:
+            cnt = len(load_sessions(h.desk, include_archived=False))
+            extra_bits.append(f"{cnt} desk")
+        print(f"  {ST.bold(str(i))}. {ST.cyan(h.name):<18} {acct:<26} {ST.dim('(' + ', '.join(extra_bits) + ')')}")
+
+    while True:
+        try:
+            raw = input(f"\nChoose profile [1-{len(choices)} or name, q to quit]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise SystemExit(130)
+        if raw.lower() in ("q", "quit"):
+            raise SystemExit(0)
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= len(choices):
+                return choices[idx - 1]
+        for h in choices:
+            if h.name == raw.lower():
+                return h
+        print(ST.yellow("  Please enter a valid number or profile name."))
+
+
+def prompt_cli_sessions(
+    all_cli_sessions: Sequence[CliSession],
+    title_label: str,
+    initial_filter: str = "",
+    unlinked_only: bool = False,
+    target_desk_name: Optional[str] = None,
+    single: bool = False,
+) -> List[CliSession]:
+    page_size = 15
+    page = 0
+    query = initial_filter
+    only_unlinked = unlinked_only
+    show_prof = len({s.profile_name for s in all_cli_sessions}) > 1
+
+    while True:
+        pool = list(all_cli_sessions)
+        if only_unlinked:
+            if target_desk_name:
+                pool = [s for s in pool if target_desk_name not in s.desktop_profiles]
+            else:
+                pool = [s for s in pool if not s.desktop_profiles]
+        filtered = match_cli_sessions(pool, query) if query else pool
+        total = len(filtered)
+        max_page = max(0, (total - 1) // page_size)
+        page = min(page, max_page)
+        start = page * page_size
+        chunk = filtered[start : start + page_size]
+
+        print()
+        meta: List[str] = []
+        if query:
+            meta.append(f"filter: '{query}'")
+        meta.append("unlinked CLI-only" if only_unlinked else "all CLI sessions")
+        if total:
+            meta.append(f"{start + 1}-{start + len(chunk)} of {total}")
+        else:
+            meta.append("0 matches")
+        print(f"{ST.bold(title_label)} {ST.dim('(' + ', '.join(meta) + ')')}")
+        render_cli_sessions_table(chunk, show_profile=show_prof, numbered=True, offset=start)
+
+        hints = ["number" if single else "number(s) e.g. 1 or 1,3", "text to filter"]
+        if max_page > 0:
+            hints.append("n/p page")
+        hints.append("u toggle unlinked")
+        if query:
+            hints.append("r reset filter")
+        hints.append("q quit")
+
+        try:
+            raw = input(f"\nSelect [{', '.join(hints)}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise SystemExit(130)
+
+        if not raw:
+            continue
+        low = raw.lower()
+        if low in ("q", "quit"):
+            raise SystemExit(0)
+        if low == "n" and page < max_page:
+            page += 1
+            continue
+        if low == "p" and page > 0:
+            page -= 1
+            continue
+        if low == "u":
+            only_unlinked = not only_unlinked
+            page = 0
+            continue
+        if low == "r":
+            query = ""
+            page = 0
+            continue
+
+        picked = _parse_selection(raw, total)
+        if picked:
+            if single and len(picked) > 1:
+                print(ST.yellow("  Please pick a single session number."))
+                continue
+            return [filtered[i - 1] for i in picked]
+
+        query = raw
+        page = 0
+
+
 def _parse_selection(raw: str, max_idx: int) -> Optional[List[int]]:
     """Parse '2', '1,3', '1-3' into 1-based indices, or return None if not a numeric selection."""
     tokens = [t.strip() for t in raw.split(",") if t.strip()]
@@ -1368,8 +2678,68 @@ def cmd_profiles(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> i
 
 
 def cmd_list(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    all_profiles = discover_all_profiles(profiles)
+    source = getattr(args, "source", None)
+    if getattr(args, "cli", False):
+        source = "cli"
+    elif not source:
+        source = "desktop"
+
+    prof_handle: Optional[ProfileHandle] = None
     if args.profile:
-        target_profiles = [resolve_profile(args.profile, profiles)]
+        prof_handle = resolve_any_profile(args.profile, profiles, all_profiles)
+        # If the user explicitly passed a CLI-only profile without --source, list its CLI sessions!
+        if prof_handle.is_cli_only and source == "desktop":
+            source = "cli"
+
+    if source == "cli":
+        cli_sessions = discover_cli_sessions(profiles, profile_filter=prof_handle, quick=True)
+        if getattr(args, "unlinked", False):
+            cli_sessions = [s for s in cli_sessions if not s.desktop_profiles]
+        if args.search:
+            cli_sessions = match_cli_sessions(cli_sessions, args.search)
+        if args.repo:
+            rq = args.repo.lower()
+            cli_sessions = [s for s in cli_sessions if rq in s.repo_name.lower() or rq in s.cwd.lower() or rq in s.slug.lower()]
+        total = len(cli_sessions)
+        if args.limit and args.limit > 0:
+            cli_sessions = cli_sessions[: args.limit]
+
+        if args.json:
+            out = [
+                {
+                    "kind": "cli",
+                    "profile": s.profile_name,
+                    "cliProfiles": s.cli_profiles,
+                    "cliSessionId": s.cli_session_id,
+                    "title": s.title,
+                    "cwd": s.cwd,
+                    "slug": s.slug,
+                    "gitBranch": s.git_branch or None,
+                    "lastActivityAt": s.last_activity_at,
+                    "model": s.model,
+                    "completedTurns": s.completed_turns,
+                    "sizeBytes": s.size_bytes,
+                    "hasSubagents": bool(s.subagent_dir),
+                    "desktopProfiles": s.desktop_profiles,
+                    "transcriptPath": str(s.jsonl_path),
+                }
+                for s in cli_sessions
+            ]
+            print(json.dumps(out, indent=2))
+            return 0
+
+        scope = prof_handle.label() if prof_handle else "all CLI profiles"
+        show_prof = prof_handle is None and len({s.profile_name for s in cli_sessions}) > 1
+        print(f"{ST.bold(f'Claude Code CLI sessions — {scope}')} {ST.dim(f'(showing {len(cli_sessions)} of {total})')}")
+        render_cli_sessions_table(cli_sessions, show_profile=show_prof)
+        return 0
+
+    # Desktop (or 'all': Desktop + unlinked CLI)
+    if prof_handle:
+        if not prof_handle.desk:
+            raise SystemExit(f"error: profile '{prof_handle.name}' is CLI-only (pass --cli to list its CLI sessions).")
+        target_profiles = [prof_handle.desk]
         show_prof = False
     else:
         target_profiles = [p for p in profiles if p.account_uuid]
@@ -1385,6 +2755,64 @@ def cmd_list(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
     if args.repo:
         rq = args.repo.lower()
         sessions = [s for s in sessions if rq in s.repo_name.lower() or rq in s.cwd.lower()]
+
+    if source == "all":
+        cli_only_sessions = [
+            s for s in discover_cli_sessions(profiles, profile_filter=prof_handle, quick=True)
+            if not s.desktop_profiles
+        ]
+        if args.search:
+            cli_only_sessions = match_cli_sessions(cli_only_sessions, args.search)
+        if args.repo:
+            rq = args.repo.lower()
+            cli_only_sessions = [s for s in cli_only_sessions if rq in s.repo_name.lower() or rq in s.cwd.lower() or rq in s.slug.lower()]
+
+        if args.json:
+            out_all: List[Dict[str, Any]] = []
+            for s in sessions:
+                out_all.append({
+                    "kind": "desktop",
+                    "profile": s.profile.name,
+                    "sessionId": s.session_id,
+                    "cliSessionId": s.cli_session_id,
+                    "title": s.title,
+                    "cwd": s.cwd,
+                    "isArchived": s.is_archived,
+                    "lastActivityAt": s.last_activity_at,
+                    "model": s.model,
+                    "completedTurns": s.completed_turns,
+                })
+            for cs in cli_only_sessions:
+                out_all.append({
+                    "kind": "cli",
+                    "profile": cs.profile_name,
+                    "cliProfiles": cs.cli_profiles,
+                    "sessionId": None,
+                    "cliSessionId": cs.cli_session_id,
+                    "title": cs.title,
+                    "cwd": cs.cwd,
+                    "isArchived": False,
+                    "lastActivityAt": cs.last_activity_at,
+                    "model": cs.model,
+                    "completedTurns": cs.completed_turns,
+                    "desktopProfiles": [],
+                })
+            out_all.sort(key=lambda x: x["lastActivityAt"], reverse=True)
+            if args.limit and args.limit > 0:
+                out_all = out_all[: args.limit]
+            print(json.dumps(out_all, indent=2))
+            return 0
+
+        lim = args.limit if (args.limit and args.limit > 0) else None
+        d_shown = sessions[:lim] if lim else sessions
+        c_shown = cli_only_sessions[:lim] if lim else cli_only_sessions
+        scope = target_profiles[0].label() if len(target_profiles) == 1 else "all profiles"
+        print(f"{ST.bold(f'Claude Desktop Code sessions — {scope}')} {ST.dim(f'(showing {len(d_shown)} of {len(sessions)})')}")
+        render_sessions_table(d_shown, show_profile=show_prof)
+        print()
+        print(f"{ST.bold(f'Unlinked Claude Code CLI sessions — {scope}')} {ST.dim(f'(showing {len(c_shown)} of {len(cli_only_sessions)})')}")
+        render_cli_sessions_table(c_shown, show_profile=len({s.profile_name for s in c_shown}) > 1)
+        return 0
 
     total = len(sessions)
     if args.limit and args.limit > 0:
@@ -1414,158 +2842,1062 @@ def cmd_list(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
     return 0
 
 
-def cmd_show(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
-    if args.from_profile:
-        search_profiles = [resolve_profile(args.from_profile, profiles)]
-    else:
-        search_profiles = [p for p in profiles if p.account_uuid]
+def _show_cli_session(cs: CliSession, all_profiles: Sequence[ProfileHandle], as_json: bool) -> int:
+    # Full parse for exact turn count / model / branch
+    full = _parse_cli_session_meta(
+        cs.jsonl_path,
+        profile_name=cs.profile_name,
+        cli_dir=cs.cli_dir,
+        cli_profiles=cs.cli_profiles,
+        quick=False,
+    )
+    full.desktop_profiles = list(cs.desktop_profiles)
+    full.desktop_session_ids = dict(cs.desktop_session_ids)
+    pids = find_running_cli_pids(full.cli_session_id)
+    handle = next((h for h in all_profiles if h.name == full.profile_name), None)
+    resume_cmd = ""
+    if handle:
+        resume_cmd, _, _ = _format_cli_resume_command(full.cli_session_id, full.cwd, handle, detect_os_name())
 
-    all_s: List[DeskSession] = []
-    for p in search_profiles:
-        all_s.extend(load_sessions(p, include_archived=True))
-
-    matches = match_sessions(all_s, args.session)
-    if not matches:
-        raise SystemExit(f"error: no session matched '{args.session}'.")
-    if len(matches) > 1:
-        print(ST.yellow(f"Multiple sessions matched '{args.session}':"))
-        render_sessions_table(matches[:15], show_profile=True)
-        raise SystemExit("Pass a more specific ID prefix or --from <profile>.")
-
-    s = matches[0]
-    transcript = find_cli_transcript(s.profile.projects_dir, s.cli_session_id)
-    wt_leases = find_worktree_leases(s.profile, s.session_id)
-    pids = find_running_pids(s)
-
-    if args.json:
+    if as_json:
         print(json.dumps({
-            "profile": s.profile.name,
-            "sessionId": s.session_id,
-            "cliSessionId": s.cli_session_id,
-            "title": s.title,
-            "cwd": s.cwd,
-            "model": s.model,
-            "completedTurns": s.completed_turns,
-            "isArchived": s.is_archived,
-            "lastActivityAt": s.last_activity_at,
-            "metadataPath": str(s.json_path),
-            "transcriptPath": str(transcript[1]) if transcript else None,
-            "hasSideNotes": s.has_side_notes,
-            "worktreeLeases": list(wt_leases.keys()),
+            "kind": "cli",
+            "profile": full.profile_name,
+            "cliProfiles": full.cli_profiles,
+            "cliSessionId": full.cli_session_id,
+            "title": full.title,
+            "cwd": full.cwd,
+            "originCwd": full.origin_cwd,
+            "slug": full.slug,
+            "gitBranch": full.git_branch or None,
+            "model": full.model,
+            "completedTurns": full.completed_turns,
+            "lastActivityAt": full.last_activity_at,
+            "transcriptPath": str(full.jsonl_path),
+            "subagentDir": str(full.subagent_dir) if full.subagent_dir else None,
+            "sizeBytes": full.size_bytes,
+            "desktopProfiles": full.desktop_profiles,
             "runningPids": pids,
+            "resumeCommand": resume_cmd or None,
         }, indent=2))
         return 0
 
-    print(f"{ST.bold(s.title)}")
-    print(f"  Profile     : {ST.cyan(s.profile.label())}")
-    print(f"  Desktop ID  : {s.session_id}")
-    print(f"  CLI ID      : {s.cli_session_id or '(none)'}")
-    print(f"  Repo / CWD  : {short_path(s.cwd) if s.cwd else '-'}")
-    print(f"  Updated     : {human_age(s.last_activity_at)}  (turns: {s.completed_turns}, model: {s.model or '-'})")
-    pid_badge = ST.yellow(f"  [RUNNING PID {', '.join(str(p) for p in pids)}]") if pids else ""
-    print(f"  Status      : {'archived' if s.is_archived else 'active'}{pid_badge}")
-    print(f"  Metadata    : {short_path(str(s.json_path))}")
-    if transcript:
-        _, tpath, sub = transcript
-        extra = " + subagents" if sub else ""
-        print(f"  Transcript  : {short_path(str(tpath))} ({human_bytes(tpath.stat().st_size)}{extra})")
+    print(f"{ST.bold(full.title)}  {ST.green('[CLI]')}")
+    profs_str = ", ".join(full.cli_profiles) if len(full.cli_profiles) > 1 else full.profile_name
+    print(f"  Profile(s)  : {ST.cyan(profs_str)}")
+    print(f"  CLI ID      : {full.cli_session_id}")
+    print(f"  Repo / CWD  : {short_path(full.cwd) if full.cwd else '-'}")
+    if full.git_branch:
+        print(f"  Branch      : {full.git_branch}")
+    print(f"  Updated     : {human_age(full.last_activity_at)}  (turns: {full.completed_turns}, model: {full.model or '-'})")
+    extra = " + subagents" if full.subagent_dir else ""
+    print(f"  Transcript  : {short_path(str(full.jsonl_path))} ({human_bytes(full.size_bytes)}{extra})")
+    if full.desktop_profiles:
+        links = ", ".join(f"{pn} ({full.desktop_session_ids.get(pn, '')[:14]})" for pn in full.desktop_profiles)
+        print(f"  Desktop     : linked in {links}")
     else:
-        print(f"  Transcript  : {ST.yellow('not found locally')}")
-    if s.has_side_notes:
-        print(f"  Side notes  : {short_path(str(s.profile.side_notes_dir / s.session_id))}")
-    if wt_leases:
-        print(f"  Worktree(s) : {', '.join(wt_leases.keys())}")
+        print(f"  Desktop     : {ST.dim('not in Desktop')}  (import with: claudiply import-cli {full.cli_session_id[:8]})")
+    if pids:
+        print(f"  Status      : {ST.yellow(f'RUNNING PID ' + ', '.join(str(p) for p in pids))}")
+    if resume_cmd:
+        print(f"  CLI Resume  : {resume_cmd}")
     return 0
 
 
+def cmd_show(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    all_profiles = discover_all_profiles(profiles)
+    force_cli = bool(getattr(args, "cli", False))
+    from_handle: Optional[ProfileHandle] = (
+        resolve_any_profile(args.from_profile, profiles, all_profiles) if args.from_profile else None
+    )
+
+    if not force_cli and (from_handle is None or from_handle.desk is not None):
+        search_profiles = [from_handle.desk] if (from_handle and from_handle.desk) else [p for p in profiles if p.account_uuid]
+        all_s: List[DeskSession] = []
+        for p in search_profiles:
+            all_s.extend(load_sessions(p, include_archived=True))
+        matches = match_sessions(all_s, args.session)
+        if len(matches) == 1:
+            s = matches[0]
+            transcript = find_cli_transcript(s.profile.projects_dir, s.cli_session_id)
+            wt_leases = find_worktree_leases(s.profile, s.session_id)
+            pids = find_running_pids(s)
+            handle = next((h for h in all_profiles if h.name == s.profile.name), None)
+            resume_cmd = ""
+            if handle and s.cli_session_id and transcript:
+                resume_cmd, _, _ = _format_cli_resume_command(s.cli_session_id, s.cwd, handle, detect_os_name())
+
+            if args.json:
+                print(json.dumps({
+                    "kind": "desktop",
+                    "profile": s.profile.name,
+                    "sessionId": s.session_id,
+                    "cliSessionId": s.cli_session_id,
+                    "title": s.title,
+                    "cwd": s.cwd,
+                    "model": s.model,
+                    "completedTurns": s.completed_turns,
+                    "isArchived": s.is_archived,
+                    "lastActivityAt": s.last_activity_at,
+                    "metadataPath": str(s.json_path),
+                    "transcriptPath": str(transcript[1]) if transcript else None,
+                    "hasSideNotes": s.has_side_notes,
+                    "worktreeLeases": list(wt_leases.keys()),
+                    "runningPids": pids,
+                    "resumeCommand": resume_cmd or None,
+                }, indent=2))
+                return 0
+
+            print(f"{ST.bold(s.title)}")
+            print(f"  Profile     : {ST.cyan(s.profile.label())}")
+            print(f"  Desktop ID  : {s.session_id}")
+            print(f"  CLI ID      : {s.cli_session_id or '(none)'}")
+            print(f"  Repo / CWD  : {short_path(s.cwd) if s.cwd else '-'}")
+            print(f"  Updated     : {human_age(s.last_activity_at)}  (turns: {s.completed_turns}, model: {s.model or '-'})")
+            pid_badge = ST.yellow(f"  [RUNNING PID {', '.join(str(p) for p in pids)}]") if pids else ""
+            print(f"  Status      : {'archived' if s.is_archived else 'active'}{pid_badge}")
+            print(f"  Metadata    : {short_path(str(s.json_path))}")
+            if transcript:
+                _, tpath, sub = transcript
+                extra = " + subagents" if sub else ""
+                print(f"  Transcript  : {short_path(str(tpath))} ({human_bytes(tpath.stat().st_size)}{extra})")
+            else:
+                print(f"  Transcript  : {ST.yellow('not found locally')}")
+            if s.has_side_notes:
+                print(f"  Side notes  : {short_path(str(s.profile.side_notes_dir / s.session_id))}")
+            if wt_leases:
+                print(f"  Worktree(s) : {', '.join(wt_leases.keys())}")
+            if resume_cmd:
+                print(f"  CLI Resume  : {resume_cmd}")
+            return 0
+        if len(matches) > 1:
+            print(ST.yellow(f"Multiple Desktop sessions matched '{args.session}':"))
+            render_sessions_table(matches[:15], show_profile=True)
+            raise SystemExit("Pass a more specific ID prefix or --from <profile>.")
+
+    # Fallback (or explicit --cli / CLI-only profile): search CLI .jsonl sessions
+    cli_pool = discover_cli_sessions(profiles, profile_filter=from_handle, quick=True)
+    cli_matches = match_cli_sessions(cli_pool, args.session)
+    if not cli_matches:
+        raise SystemExit(f"error: no Desktop or CLI session matched '{args.session}'.")
+    if len(cli_matches) > 1:
+        print(ST.yellow(f"Multiple CLI sessions matched '{args.session}':"))
+        render_cli_sessions_table(cli_matches[:15], show_profile=True)
+        raise SystemExit("Pass a more specific CLI session ID prefix or --from <profile>.")
+    return _show_cli_session(cli_matches[0], all_profiles, as_json=args.json)
+
+
 def cmd_transfer(mode: str, args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Universal session move/copy supporting Desktop<->Desktop, CLI->Desktop, Desktop->CLI, and CLI<->CLI."""
     is_tty = sys.stdin.isatty() and sys.stdout.isatty()
-    signed_in = [p for p in profiles if p.account_uuid]
-    if len(signed_in) < 2 and mode == "move":
-        raise SystemExit(
-            "error: need at least two signed-in Claude Desktop profiles to move sessions.\n"
-            "Run 'claudiply profiles' to see detected profiles."
-        )
+    all_profiles = discover_all_profiles(profiles)
+    if not all_profiles:
+        raise SystemExit("error: no Claude Desktop or CLI profiles found. Run 'claudiply profiles' to inspect.")
 
-    src_profile: Optional[DeskProfile] = (
-        resolve_profile(args.from_profile, profiles) if args.from_profile else None
+    from_cli_flag = bool(getattr(args, "cli", False))
+    to_cli_flag = bool(getattr(args, "to_cli", False))
+
+    src_handle: Optional[ProfileHandle] = (
+        resolve_any_profile(args.from_profile, profiles, all_profiles) if args.from_profile else None
     )
-    dst_profile: Optional[DeskProfile] = (
-        resolve_profile(args.to_profile, profiles) if args.to_profile else None
+    dst_handle: Optional[ProfileHandle] = (
+        resolve_any_profile(args.to_profile, profiles, all_profiles) if args.to_profile else None
     )
 
-    selected: List[DeskSession] = []
+    # Determine source kind ("desktop" vs "cli")
+    src_kind: Optional[str] = None
+    if from_cli_flag or (src_handle is not None and src_handle.is_cli_only):
+        src_kind = "cli"
+
+    selected_desk: List[DeskSession] = []
+    selected_cli: List[CliSession] = []
 
     if args.session:
-        search_profiles = [src_profile] if src_profile else signed_in
-        pool: List[DeskSession] = []
-        for p in search_profiles:
-            pool.extend(load_sessions(p, include_archived=True))
-        matches = match_sessions(pool, args.session)
-        if not matches:
-            raise SystemExit(f"error: no session matched '{args.session}'.")
-        if len(matches) == 1:
-            selected = matches
-            src_profile = matches[0].profile
-        elif is_tty:
-            if not src_profile:
-                # If all matches belong to one profile, use it directly
-                uniq = {m.profile.name: m.profile for m in matches}
-                if len(uniq) == 1:
-                    src_profile = next(iter(uniq.values()))
+        # Try Desktop first unless --cli or CLI-only --from was given
+        if src_kind != "cli":
+            search_desk = [src_handle.desk] if (src_handle and src_handle.desk) else [p for p in profiles if p.account_uuid]
+            desk_pool: List[DeskSession] = []
+            for p in search_desk:
+                desk_pool.extend(load_sessions(p, include_archived=True))
+            d_matches = match_sessions(desk_pool, args.session)
+            if d_matches:
+                src_kind = "desktop"
+                if len(d_matches) == 1:
+                    selected_desk = d_matches
+                    src_handle = next((h for h in all_profiles if h.name == d_matches[0].profile.name), None)
+                elif is_tty:
+                    if not src_handle:
+                        uniq = {m.profile.name: m.profile for m in d_matches}
+                        if len(uniq) == 1:
+                            p0 = next(iter(uniq.values()))
+                        else:
+                            p0 = prompt_profile("Matches span multiple profiles — choose source profile", list(uniq.values()))
+                        src_handle = next((h for h in all_profiles if h.name == p0.name), None)
+                    assert src_handle is not None and src_handle.desk is not None
+                    selected_desk = prompt_sessions(src_handle.desk, initial_filter=args.session, include_archived=args.all)
                 else:
-                    src_profile = prompt_profile("Matches span multiple profiles — choose source profile", list(uniq.values()))
-            selected = prompt_sessions(src_profile, initial_filter=args.session, include_archived=args.all)
-        else:
-            print(f"error: '{args.session}' matched {len(matches)} sessions; be more specific or pass --from:", file=sys.stderr)
-            render_sessions_table(matches[:15], show_profile=True)
-            return 1
+                    print(f"error: '{args.session}' matched {len(d_matches)} Desktop sessions; be more specific or pass --from:", file=sys.stderr)
+                    render_sessions_table(d_matches[:15], show_profile=True)
+                    return 1
+
+        # Fallback to CLI sessions if no Desktop match (or --cli was specified)
+        if src_kind is None or src_kind == "cli":
+            cli_pool = discover_cli_sessions(profiles, profile_filter=src_handle, quick=True)
+            c_matches = match_cli_sessions(cli_pool, args.session)
+            if not c_matches:
+                raise SystemExit(f"error: no Desktop or CLI session matched '{args.session}'.")
+            src_kind = "cli"
+            if len(c_matches) == 1:
+                selected_cli = c_matches
+                if not src_handle:
+                    src_handle = next((h for h in all_profiles if h.name == c_matches[0].profile_name), None)
+            elif is_tty:
+                selected_cli = prompt_cli_sessions(c_matches, f"CLI sessions matching '{args.session}'", initial_filter=args.session)
+                if not src_handle and selected_cli:
+                    src_handle = next((h for h in all_profiles if h.name == selected_cli[0].profile_name), None)
+            else:
+                print(f"error: '{args.session}' matched {len(c_matches)} CLI sessions; be more specific or pass --from:", file=sys.stderr)
+                render_cli_sessions_table(c_matches[:15], show_profile=True)
+                return 1
     else:
         if not is_tty:
-            raise SystemExit(f"error: specify <session> and <to-profile> when running non-interactively.")
-        if not src_profile:
-            src_profile = prompt_profile(f"Source profile (where the session lives now)", profiles)
-        selected = prompt_sessions(src_profile, include_archived=args.all)
+            raise SystemExit("error: specify <session> and <to-profile> when running non-interactively.")
+        if not src_handle:
+            src_handle = prompt_any_profile("Source profile (where the session lives now)", all_profiles)
+        if src_kind is None:
+            if src_handle.has_desktop and src_handle.projects_dir.is_dir():
+                try:
+                    k_in = input("\nSource type: [1] Desktop Code sessions (default)  [2] Claude Code CLI sessions: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    return 130
+                src_kind = "cli" if k_in in ("2", "cli", "c") else "desktop"
+            elif src_handle.has_desktop:
+                src_kind = "desktop"
+            else:
+                src_kind = "cli"
 
-    assert src_profile is not None
-    if not dst_profile:
+        if src_kind == "desktop":
+            assert src_handle.desk is not None
+            selected_desk = prompt_sessions(src_handle.desk, include_archived=args.all)
+        else:
+            cli_pool = discover_cli_sessions(profiles, profile_filter=src_handle, quick=True)
+            if not cli_pool:
+                raise SystemExit(f"error: no CLI sessions found in '{src_handle.name}'.")
+            selected_cli = prompt_cli_sessions(cli_pool, f"CLI sessions in {ST.cyan(src_handle.label())}")
+
+    assert src_handle is not None and src_kind is not None
+
+    if not dst_handle:
         if not is_tty:
             raise SystemExit("error: specify <to-profile> when running non-interactively.")
-        dst_profile = prompt_profile(
+        # Allow selecting the same profile when converting CLI <-> Desktop or when copying
+        excl = src_handle.name if (mode == "move" and src_kind == "desktop" and not to_cli_flag) else None
+        # Only exclude same profile if we're guaranteed same-kind move; if user picks same profile in Desktop->CLI or CLI->Desktop that's valid!
+        if mode == "move" and src_kind == "desktop" and len([h for h in all_profiles if h.name != src_handle.name]) > 0 and not to_cli_flag:
+            excl = None  # allow same profile if user wants Desktop -> CLI demotion, or validate below
+        dst_handle = prompt_any_profile(
             f"Destination profile ({mode} into)",
-            profiles,
-            exclude=src_profile.name if mode == "move" else None,
+            all_profiles,
+            exclude=excl,
         )
 
-    if mode == "move" and src_profile.name == dst_profile.name:
-        raise SystemExit(f"error: source and destination profile are both '{src_profile.name}'.")
+    # Determine destination kind ("desktop" vs "cli")
+    if to_cli_flag or dst_handle.is_cli_only or not dst_handle.has_desktop:
+        dst_kind = "cli"
+    elif src_kind == "desktop" and dst_handle.name == src_handle.name and mode == "move":
+        # Moving Desktop -> same profile only makes sense if demoting to CLI-only
+        if is_tty:
+            if confirm(f"'{dst_handle.name}' is the same profile. Remove Desktop wrapper and keep as CLI-only?"):
+                dst_kind = "cli"
+            else:
+                raise SystemExit(f"error: source and destination profile are both '{src_handle.name}'.")
+        else:
+            raise SystemExit(f"error: source and destination profile are both '{src_handle.name}' (pass --to-cli to demote to CLI-only).")
+    else:
+        dst_kind = "desktop"
 
-    plans = [build_plan(mode, s, dst_profile) for s in selected]
-    print_plan(plans)
+    # Dispatch across all 4 combinations!
+    # 1. Desktop -> Desktop
+    if src_kind == "desktop" and dst_kind == "desktop":
+        assert dst_handle.desk is not None
+        if mode == "move" and src_handle.name == dst_handle.name:
+            raise SystemExit(f"error: source and destination profile are both '{src_handle.name}'.")
+        plans = [build_plan(mode, s, dst_handle.desk) for s in selected_desk]
+        print_plan(plans)
+        if args.dry_run:
+            print(f"\n{ST.dim('[dry-run] No changes made.')}")
+            return 0
+        if not args.yes:
+            if not is_tty:
+                raise SystemExit("error: pass --yes to confirm in non-interactive mode (or --dry-run to preview).")
+            if not confirm(f"Proceed with {mode}?"):
+                print("Cancelled.")
+                return 0
+        for plan in plans:
+            execute_plan(plan, force=args.force)
+        verb_past = "Moved" if mode == "move" else "Copied"
+        plural = "session" if len(plans) == 1 else "sessions"
+        print(f"\n{ST.green(f'Done! {verb_past} {len(plans)} {plural} -> {dst_handle.desk.label()}.')}")
+        reopen_hint = (
+            f"Press Cmd+R (macOS) / Ctrl+R or reopen Claude Desktop ({dst_handle.desk.launcher or dst_handle.name})"
+            if detect_os_name() == "macos"
+            else f"Reload (Ctrl+R) or reopen Claude Desktop ({dst_handle.desk.launcher or dst_handle.name})"
+        )
+        print(ST.dim(f"Next: {reopen_hint} to see the updated Code sidebar."))
+        return 0
 
+    # 2. CLI -> Desktop
+    if src_kind == "cli" and dst_kind == "desktop":
+        assert dst_handle.desk is not None
+        c2d_plans = [build_cli_to_desk_plan(mode, s, src_handle, dst_handle.desk) for s in selected_cli]
+        print_cli_to_desk_plan(c2d_plans)
+        if args.dry_run:
+            print(f"\n{ST.dim('[dry-run] No changes made.')}")
+            return 0
+        if not args.yes:
+            if not is_tty:
+                raise SystemExit("error: pass --yes to confirm in non-interactive mode (or --dry-run to preview).")
+            if not confirm(f"Proceed with {mode}?"):
+                print("Cancelled.")
+                return 0
+        for plan in c2d_plans:
+            execute_cli_to_desk_plan(plan, force=args.force)
+        verb_past = "Moved" if mode == "move" else "Copied"
+        plural = "session" if len(c2d_plans) == 1 else "sessions"
+        print(f"\n{ST.green(f'Done! {verb_past} {len(c2d_plans)} CLI {plural} -> {dst_handle.desk.label()} (Desktop).')}")
+        reopen_hint = (
+            f"Press Cmd+R (macOS) / Ctrl+R or reopen Claude Desktop ({dst_handle.desk.launcher or dst_handle.name})"
+            if detect_os_name() == "macos"
+            else f"Reload (Ctrl+R) or reopen Claude Desktop ({dst_handle.desk.launcher or dst_handle.name})"
+        )
+        print(ST.dim(f"Next: {reopen_hint} to see the session in the Code sidebar."))
+        return 0
+
+    # 3. Desktop -> CLI
+    if src_kind == "desktop" and dst_kind == "cli":
+        d2c_plans = [build_desk_to_cli_plan(mode, s, dst_handle) for s in selected_desk]
+        print_desk_to_cli_plan(d2c_plans)
+        if args.dry_run:
+            print(f"\n{ST.dim('[dry-run] No changes made.')}")
+            return 0
+        if not args.yes:
+            if not is_tty:
+                raise SystemExit("error: pass --yes to confirm in non-interactive mode (or --dry-run to preview).")
+            if not confirm(f"Proceed with {mode}?"):
+                print("Cancelled.")
+                return 0
+        for plan in d2c_plans:
+            execute_desk_to_cli_plan(plan, force=args.force)
+        verb_past = "Moved" if mode == "move" else "Copied"
+        plural = "session" if len(d2c_plans) == 1 else "sessions"
+        print(f"\n{ST.green(f'Done! {verb_past} {len(d2c_plans)} Desktop {plural} -> {dst_handle.label()} (CLI).')}")
+        if len(d2c_plans) == 1:
+            cmd_str, _, _ = _format_cli_resume_command(
+                d2c_plans[0].new_cli_session_id, d2c_plans[0].session.cwd, dst_handle, detect_os_name()
+            )
+            print(ST.dim(f"Next: {cmd_str}"))
+        return 0
+
+    # 4. CLI -> CLI
+    c2c_plans = [build_cli_to_cli_plan(mode, s, src_handle, dst_handle) for s in selected_cli]
+    print_cli_to_cli_plan(c2c_plans)
     if args.dry_run:
         print(f"\n{ST.dim('[dry-run] No changes made.')}")
         return 0
-
+    if mode == "move" and all(p.shared_projects_dir for p in c2c_plans):
+        return 0
     if not args.yes:
         if not is_tty:
             raise SystemExit("error: pass --yes to confirm in non-interactive mode (or --dry-run to preview).")
         if not confirm(f"Proceed with {mode}?"):
             print("Cancelled.")
             return 0
+    for plan in c2c_plans:
+        execute_cli_to_cli_plan(plan, force=args.force)
+    verb_past = "Moved" if mode == "move" else "Copied"
+    plural = "session" if len(c2c_plans) == 1 else "sessions"
+    print(f"\n{ST.green(f'Done! {verb_past} {len(c2c_plans)} CLI {plural} -> {dst_handle.label()} (CLI).')}")
+    if len(c2c_plans) == 1:
+        cmd_str, _, _ = _format_cli_resume_command(
+            c2c_plans[0].new_cli_session_id, c2c_plans[0].session.cwd, dst_handle, detect_os_name()
+        )
+        print(ST.dim(f"Next: {cmd_str}"))
+    return 0
+
+
+def cmd_import_cli(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Promote/import Claude Code CLI session(s) (.jsonl) into a Claude Desktop Code sidebar."""
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    all_profiles = discover_all_profiles(profiles)
+    signed_in_desk = [p for p in profiles if p.account_uuid]
+    if not signed_in_desk:
+        raise SystemExit(
+            "error: no signed-in Claude Desktop profiles found.\n"
+            "Launch Claude Desktop once and sign in, or run 'claudiply new-profile'."
+        )
+
+    src_handle: Optional[ProfileHandle] = (
+        resolve_any_profile(args.from_profile, profiles, all_profiles) if args.from_profile else None
+    )
+    dst_desk: Optional[DeskProfile] = (
+        resolve_profile(args.to_profile, profiles) if args.to_profile else None
+    )
+
+    cli_pool = discover_cli_sessions(profiles, profile_filter=src_handle, quick=True)
+    if not cli_pool:
+        scope = src_handle.name if src_handle else "any profile"
+        raise SystemExit(f"error: no Claude Code CLI (.jsonl) sessions found in {scope}.")
+
+    selected: List[CliSession] = []
+    if args.session:
+        matches = match_cli_sessions(cli_pool, args.session)
+        if not matches:
+            raise SystemExit(f"error: no CLI session matched '{args.session}'.")
+        if len(matches) == 1:
+            selected = matches
+        elif is_tty:
+            selected = prompt_cli_sessions(
+                matches,
+                f"CLI sessions matching '{args.session}'",
+                initial_filter=args.session,
+                unlinked_only=args.unlinked,
+                target_desk_name=dst_desk.name if dst_desk else None,
+            )
+        else:
+            print(f"error: '{args.session}' matched {len(matches)} CLI sessions; be more specific or pass --from:", file=sys.stderr)
+            render_cli_sessions_table(matches[:15], show_profile=True)
+            return 1
+    else:
+        if not is_tty:
+            raise SystemExit("error: specify <session> when running non-interactively.")
+        selected = prompt_cli_sessions(
+            cli_pool,
+            f"Choose CLI session(s) to import into Claude Desktop",
+            unlinked_only=args.unlinked,
+            target_desk_name=dst_desk.name if dst_desk else None,
+        )
+
+    if not src_handle:
+        src_handle = next((h for h in all_profiles if h.name == selected[0].profile_name), None)
+        if not src_handle:
+            src_handle = ProfileHandle(
+                name=selected[0].profile_name,
+                cli_dir=selected[0].cli_dir,
+                projects_dir=selected[0].cli_dir / "projects",
+                account_uuid=None,
+                org_uuid=None,
+                email="",
+                cli_launcher=_detect_cli_launcher(selected[0].profile_name),
+                desk=None,
+            )
+
+    if not dst_desk:
+        # Prefer matching Desktop profile if only 1 exists; else prompt in TTY
+        same_desk = next((p for p in signed_in_desk if p.name == src_handle.name), None)
+        if len(signed_in_desk) == 1:
+            dst_desk = signed_in_desk[0]
+        elif not is_tty:
+            if same_desk:
+                dst_desk = same_desk
+            else:
+                raise SystemExit("error: multiple Desktop profiles exist — specify <to-profile>.")
+        else:
+            dst_desk = prompt_profile("Target Claude Desktop profile (import into)", profiles)
+
+    if args.copy and args.move:
+        raise SystemExit("error: --copy and --move cannot be used together.")
+    plan_mode = "copy" if args.copy else ("move" if args.move else "link")
+    title_ov = args.title if (args.title and len(selected) == 1) else None
+    plans = [build_cli_to_desk_plan(plan_mode, s, src_handle, dst_desk, title_override=title_ov) for s in selected]
+    print_cli_to_desk_plan(plans)
+
+    if args.dry_run:
+        print(f"\n{ST.dim('[dry-run] No changes made.')}")
+        return 0
+    if not args.yes:
+        if not is_tty:
+            raise SystemExit("error: pass --yes to confirm in non-interactive mode (or --dry-run to preview).")
+        if not confirm(f"Import {len(plans)} CLI session(s) into {dst_desk.name} Desktop?"):
+            print("Cancelled.")
+            return 0
 
     for plan in plans:
-        execute_plan(plan, force=args.force)
+        execute_cli_to_desk_plan(plan, force=args.force)
 
-    verb_past = "Moved" if mode == "move" else "Copied"
     plural = "session" if len(plans) == 1 else "sessions"
-    print(f"\n{ST.green(f'Done! {verb_past} {len(plans)} {plural} -> {dst_profile.label()}.')}")
+    print(f"\n{ST.green(f'Done! Imported {len(plans)} CLI {plural} into {dst_desk.label()}.')}")
     reopen_hint = (
-        f"Press Cmd+R (macOS) / Ctrl+R or reopen Claude Desktop ({dst_profile.launcher or dst_profile.name})"
+        f"Press Cmd+R (macOS) / Ctrl+R or reopen Claude Desktop ({dst_desk.launcher or dst_desk.name})"
         if detect_os_name() == "macos"
-        else f"Reload (Ctrl+R) or reopen Claude Desktop ({dst_profile.launcher or dst_profile.name})"
+        else f"Reload (Ctrl+R) or reopen Claude Desktop ({dst_desk.launcher or dst_desk.name})"
     )
-    print(ST.dim(f"Next: {reopen_hint} to see the updated Code sidebar."))
+    print(ST.dim(f"Next: {reopen_hint} to see the session in the Code sidebar."))
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Resume any Claude Desktop Code or CLI session directly in Claude Code CLI."""
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    all_profiles = discover_all_profiles(profiles)
+    if not all_profiles:
+        raise SystemExit("error: no Claude profiles found.")
+
+    from_handle: Optional[ProfileHandle] = (
+        resolve_any_profile(args.from_profile, profiles, all_profiles) if args.from_profile else None
+    )
+    as_handle: Optional[ProfileHandle] = (
+        resolve_any_profile(args.as_profile, profiles, all_profiles) if args.as_profile else None
+    )
+
+    picked_desk: Optional[DeskSession] = None
+    picked_cli: Optional[CliSession] = None
+    src_handle: Optional[ProfileHandle] = from_handle
+
+    if args.session:
+        if not args.cli and (from_handle is None or from_handle.desk is not None):
+            search_desk = [from_handle.desk] if (from_handle and from_handle.desk) else [p for p in profiles if p.account_uuid]
+            dpool: List[DeskSession] = []
+            for p in search_desk:
+                dpool.extend(load_sessions(p, include_archived=True))
+            dm = match_sessions(dpool, args.session)
+            # If --as is explicitly given and all matches are synced copies of the exact same CLI session, pick the first
+            if (
+                len(dm) > 1
+                and as_handle is not None
+                and all(x.cli_session_id for x in dm)
+                and len({(x.cli_session_id, os.path.realpath(x.profile.projects_dir)) for x in dm}) == 1
+            ):
+                dm = [dm[0]]
+            if len(dm) == 1:
+                picked_desk = dm[0]
+                src_handle = next((h for h in all_profiles if h.name == picked_desk.profile.name), src_handle)
+            elif len(dm) > 1:
+                if is_tty:
+                    p0 = dm[0].profile if len({x.profile.name for x in dm}) == 1 else prompt_profile("Multiple profiles matched — choose profile", list({x.profile.name: x.profile for x in dm}.values()))
+                    res_list = prompt_sessions(p0, initial_filter=args.session, include_archived=True)
+                    picked_desk = res_list[0]
+                    src_handle = next((h for h in all_profiles if h.name == picked_desk.profile.name), src_handle)
+                else:
+                    print(f"error: '{args.session}' matched {len(dm)} Desktop sessions; pass a more specific ID or --from:", file=sys.stderr)
+                    render_sessions_table(dm[:15], show_profile=True)
+                    return 1
+
+        if picked_desk is None:
+            cpool = discover_cli_sessions(profiles, profile_filter=from_handle, quick=True)
+            cm = match_cli_sessions(cpool, args.session)
+            if not cm:
+                raise SystemExit(f"error: no Desktop or CLI session matched '{args.session}'.")
+            if len(cm) == 1:
+                picked_cli = cm[0]
+            elif is_tty:
+                picked_cli = prompt_cli_sessions(cm, f"CLI sessions matching '{args.session}'", initial_filter=args.session, single=True)[0]
+            else:
+                print(f"error: '{args.session}' matched {len(cm)} CLI sessions; pass a more specific ID or --from:", file=sys.stderr)
+                render_cli_sessions_table(cm[:15], show_profile=True)
+                return 1
+            if not src_handle:
+                src_handle = next((h for h in all_profiles if h.name == picked_cli.profile_name), None)
+    else:
+        if not is_tty:
+            raise SystemExit("error: specify <session> when running non-interactively.")
+        if not src_handle:
+            src_handle = prompt_any_profile("Which profile has the session you want to resume?", all_profiles)
+        if not args.cli and src_handle.has_desktop:
+            try:
+                k_in = input("\nSession source: [1] Desktop Code sessions (default)  [2] Claude Code CLI sessions: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 130
+            use_cli = k_in in ("2", "cli", "c")
+        else:
+            use_cli = True
+
+        if not use_cli and src_handle.desk:
+            picked_desk = prompt_sessions(src_handle.desk, include_archived=False)[0]
+        else:
+            cpool = discover_cli_sessions(profiles, profile_filter=src_handle, quick=True)
+            if not cpool:
+                raise SystemExit(f"error: no CLI sessions found in '{src_handle.name}'.")
+            picked_cli = prompt_cli_sessions(cpool, f"CLI sessions in {ST.cyan(src_handle.label())}", single=True)[0]
+
+    assert src_handle is not None
+    if picked_desk is not None:
+        title = picked_desk.title
+        cli_sid = picked_desk.cli_session_id
+        cwd = picked_desk.cwd
+        transcript = find_cli_transcript(picked_desk.profile.projects_dir, cli_sid)
+        if not cli_sid or not transcript:
+            raise SystemExit(
+                f"error: Desktop session '{title}' ({picked_desk.session_id}) has no local CLI transcript to resume."
+            )
+        slug, src_jsonl, src_sub = transcript
+        src_kind = "desktop"
+    else:
+        assert picked_cli is not None
+        title = picked_cli.title
+        cli_sid = picked_cli.cli_session_id
+        cwd = picked_cli.cwd
+        slug, src_jsonl, src_sub = picked_cli.slug, picked_cli.jsonl_path, picked_cli.subagent_dir
+        src_kind = "cli"
+
+    # Optional interactive target profile switch
+    if as_handle is None and is_tty and not args.session and len(all_profiles) > 1:
+        try:
+            as_in = input(f"\nRun Claude Code CLI as profile [Enter={src_handle.name}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 130
+        if as_in:
+            as_handle = resolve_any_profile(as_in, profiles, all_profiles)
+
+    target = as_handle or src_handle
+    shared_pdir = (
+        src_handle.projects_dir.exists()
+        and target.projects_dir.exists()
+        and os.path.realpath(src_handle.projects_dir) == os.path.realpath(target.projects_dir)
+    )
+    transfer_mode = getattr(args, "transfer", None)
+
+    if not shared_pdir:
+        if not transfer_mode:
+            if is_tty and not args.dry_run:
+                print(
+                    f"\n{ST.yellow('Note:')} '{target.name}' uses an isolated projects/ directory "
+                    f"({short_path(str(target.projects_dir))})."
+                )
+                try:
+                    t_in = input("Transfer transcript there before resuming? [c]opy (default) / [m]ove / [n]o: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    return 130
+                if t_in in ("", "c", "copy"):
+                    transfer_mode = "copy"
+                elif t_in in ("m", "move"):
+                    transfer_mode = "move"
+                else:
+                    print("Cancelled.")
+                    return 0
+            else:
+                raise SystemExit(
+                    f"error: target profile '{target.name}' has an isolated projects/ directory from '{src_handle.name}'.\n"
+                    f"Re-run with --transfer copy (or --transfer move) to transfer the transcript first."
+                )
+
+    eff_cli_sid = cli_sid
+    if not shared_pdir and transfer_mode:
+        if src_kind == "desktop":
+            assert picked_desk is not None
+            d2c = build_desk_to_cli_plan(transfer_mode, picked_desk, target)
+            print_desk_to_cli_plan([d2c])
+            eff_cli_sid = d2c.new_cli_session_id
+            if not args.dry_run:
+                if not args.yes and is_tty and not confirm(f"Proceed with {transfer_mode} before resuming?"):
+                    print("Cancelled.")
+                    return 0
+                execute_desk_to_cli_plan(d2c, force=args.force)
+        else:
+            assert picked_cli is not None
+            c2c = build_cli_to_cli_plan(transfer_mode, picked_cli, src_handle, target)
+            print_cli_to_cli_plan([c2c])
+            eff_cli_sid = c2c.new_cli_session_id
+            if not args.dry_run:
+                if not args.yes and is_tty and not confirm(f"Proceed with {transfer_mode} before resuming?"):
+                    print("Cancelled.")
+                    return 0
+                execute_cli_to_cli_plan(c2c, force=args.force)
+
+    os_name = detect_os_name()
+    cmd_str, argv, env_ov = _format_cli_resume_command(eff_cli_sid, cwd, target, os_name)
+    pids = find_running_cli_pids(eff_cli_sid)
+
+    print(f"\n{ST.bold('Resume in Claude Code CLI')}")
+    print(f"  Session : {ST.bold(title)}  {ST.dim(eff_cli_sid)}")
+    print(f"  Profile : {ST.cyan(target.label())}")
+    print(f"  CWD     : {short_path(cwd) if cwd else ST.red('(unknown)')}")
+    if cwd and not Path(cwd).is_dir():
+        print(f"  {ST.red('WARNING : working directory does not exist on disk!')} (use 'claudiply relocate' to move it)")
+    if pids:
+        print(f"  {ST.yellow('WARNING : session appears active in running Claude PID(s): ' + ', '.join(str(p) for p in pids))}")
+    print(f"  Command : {cmd_str}")
+
+    if args.dry_run:
+        print(f"\n{ST.dim('[dry-run] No process started.')}")
+        return 0
+
+    use_exec = bool(args.exec)
+    tmux_sess = args.tmux
+
+    # Interactive launch choice when invoked from wizard / without flags
+    if not use_exec and tmux_sess is None and is_tty and not args.session:
+        print("\nHow would you like to resume?")
+        print(f"  {ST.bold('1')}. Print command only")
+        print(f"  {ST.bold('2')}. Launch right here (--exec)")
+        if os_name != "windows" and shutil.which("tmux"):
+            print(f"  {ST.bold('3')}. Launch in tmux session")
+        try:
+            how = input("Choose [1]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 130
+        if how in ("2", "exec", "e"):
+            use_exec = True
+        elif how in ("3", "tmux", "t") and os_name != "windows":
+            try:
+                tn = input("tmux session name [claudiply-cli]: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 130
+            tmux_sess = tn or "claudiply-cli"
+
+    if use_exec:
+        if not cwd or not Path(cwd).is_dir():
+            raise SystemExit(f"error: working directory does not exist: {cwd or '(unknown)'} (relocate it first with 'claudiply relocate').")
+        claude_bin = shutil.which("claude")
+        if not claude_bin:
+            raise SystemExit("error: 'claude' executable not found on PATH.")
+        if not args.yes and is_tty and not confirm(f"Resume '{title}' as {target.name} in this terminal?"):
+            print("Cancelled.")
+            return 0
+        env = {**os.environ, **env_ov}
+        os.chdir(cwd)
+        os.execvpe(claude_bin, [claude_bin, *argv[1:]], env)
+        return 0
+
+    if tmux_sess is not None:
+        if os_name == "windows":
+            raise SystemExit("error: --tmux is only supported on macOS and Linux.")
+        tmux_bin = shutil.which("tmux")
+        if not tmux_bin:
+            raise SystemExit("error: 'tmux' is not installed or not on PATH.")
+        if not cwd or not Path(cwd).is_dir():
+            raise SystemExit(f"error: working directory does not exist: {cwd or '(unknown)'}.")
+        sess_name = tmux_sess or "claudiply-cli"
+        if not args.yes and is_tty and not confirm(f"Launch '{title}' in tmux session '{sess_name}'?"):
+            print("Cancelled.")
+            return 0
+        has_sess = subprocess.run(
+            [tmux_bin, "has-session", "-t", sess_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        win_name = re.sub(r"[^A-Za-z0-9_-]", "-", Path(cwd).name or eff_cli_sid[:8])[:20] or "claude"
+        shell_cmd = (
+            f"CLAUDE_CONFIG_DIR={shlex.quote(env_ov['CLAUDE_CONFIG_DIR'])} "
+            f"{' '.join(shlex.quote(a) for a in argv)}"
+        )
+        if not has_sess:
+            subprocess.run([tmux_bin, "new-session", "-d", "-s", sess_name, "-n", win_name, "-c", cwd, shell_cmd], check=True)
+        else:
+            subprocess.run([tmux_bin, "new-window", "-t", sess_name, "-n", win_name, "-c", cwd, shell_cmd], check=True)
+        print(f"\n{ST.green(f'Started session in tmux session {sess_name!r} (window {win_name!r}).')}")
+        print(ST.dim(f"Attach with: tmux attach -t {sess_name}"))
+        return 0
+
+    print(ST.dim("\nTip: re-run with --exec to launch directly, or --tmux [name] to open in tmux."))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Session working-directory relocation (claudiply relocate)
+# ---------------------------------------------------------------------------
+
+def encode_project_slug(path: str) -> str:
+    """Encode a filesystem path into Claude Code's projects/<slug> folder name."""
+    return re.sub(r"[^A-Za-z0-9-]", "-", path)
+
+
+def _append_relocated_record(
+    jsonl_path: Path,
+    cli_session_id: str,
+    new_cwd: str,
+    old_cwd: str = "",
+    rewrite_cwd: bool = False,
+) -> None:
+    """Append Claude Code's native `relocated` record (and optionally rewrite historical cwd fields)."""
+    reloc_rec = json.dumps(
+        {"type": "relocated", "sessionId": cli_session_id, "relocatedCwd": new_cwd},
+        ensure_ascii=False,
+    ) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".jsonl", dir=str(jsonl_path.parent))
+    try:
+        with open(jsonl_path, encoding="utf-8", errors="replace") as fin, os.fdopen(
+            fd, "w", encoding="utf-8"
+        ) as fout:
+            last_ended_nl = True
+            for line in fin:
+                last_ended_nl = line.endswith("\n")
+                if rewrite_cwd and old_cwd and old_cwd in line:
+                    stripped = line.strip()
+                    if stripped.startswith("{"):
+                        try:
+                            rec = json.loads(stripped)
+                            if isinstance(rec, dict) and rec.get("cwd") == old_cwd:
+                                rec["cwd"] = new_cwd
+                                fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                                last_ended_nl = True
+                                continue
+                        except Exception:
+                            pass
+                fout.write(line)
+            if not last_ended_nl:
+                fout.write("\n")
+            fout.write(reloc_rec)
+        try:
+            os.chmod(tmp_name, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_name, jsonl_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def cmd_relocate(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Change the working directory (CWD) of a Claude Desktop Code or CLI session."""
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    all_profiles = discover_all_profiles(profiles)
+    if not all_profiles:
+        raise SystemExit("error: no Claude profiles found.")
+
+    from_handle: Optional[ProfileHandle] = (
+        resolve_any_profile(args.from_profile, profiles, all_profiles) if args.from_profile else None
+    )
+
+    picked_desk: Optional[DeskSession] = None
+    picked_cli: Optional[CliSession] = None
+    src_handle: Optional[ProfileHandle] = from_handle
+
+    if args.session:
+        if not args.cli and (from_handle is None or from_handle.desk is not None):
+            search_desk = [from_handle.desk] if (from_handle and from_handle.desk) else [p for p in profiles if p.account_uuid]
+            dpool: List[DeskSession] = []
+            for p in search_desk:
+                dpool.extend(load_sessions(p, include_archived=True))
+            dm = match_sessions(dpool, args.session)
+            # When relocating across synced Desktop profiles (same cliSessionId + same projects/), treat synced copies as one logical session
+            if (
+                len(dm) > 1
+                and not args.single_profile
+                and all(x.cli_session_id for x in dm)
+                and len({(x.cli_session_id, os.path.realpath(x.profile.projects_dir)) for x in dm}) == 1
+            ):
+                dm = [dm[0]]
+            if len(dm) == 1:
+                picked_desk = dm[0]
+                src_handle = next((h for h in all_profiles if h.name == picked_desk.profile.name), src_handle)
+            elif len(dm) > 1:
+                if is_tty:
+                    p0 = dm[0].profile if len({x.profile.name for x in dm}) == 1 else prompt_profile("Multiple profiles matched — choose profile", list({x.profile.name: x.profile for x in dm}.values()))
+                    picked_desk = prompt_sessions(p0, initial_filter=args.session, include_archived=True)[0]
+                    src_handle = next((h for h in all_profiles if h.name == picked_desk.profile.name), src_handle)
+                else:
+                    print(f"error: '{args.session}' matched {len(dm)} Desktop sessions; pass a more specific ID or --from:", file=sys.stderr)
+                    render_sessions_table(dm[:15], show_profile=True)
+                    return 1
+        if picked_desk is None:
+            cpool = discover_cli_sessions(profiles, profile_filter=from_handle, quick=True)
+            cm = match_cli_sessions(cpool, args.session)
+            if not cm:
+                raise SystemExit(f"error: no Desktop or CLI session matched '{args.session}'.")
+            if len(cm) == 1:
+                picked_cli = cm[0]
+            elif is_tty:
+                picked_cli = prompt_cli_sessions(cm, f"CLI sessions matching '{args.session}'", initial_filter=args.session, single=True)[0]
+            else:
+                print(f"error: '{args.session}' matched {len(cm)} CLI sessions; pass a more specific ID or --from:", file=sys.stderr)
+                render_cli_sessions_table(cm[:15], show_profile=True)
+                return 1
+            if not src_handle:
+                src_handle = next((h for h in all_profiles if h.name == picked_cli.profile_name), None)
+    else:
+        if not is_tty:
+            raise SystemExit("error: specify <session> and <new-dir> when running non-interactively.")
+        if not src_handle:
+            src_handle = prompt_any_profile("Which profile has the session you want to relocate?", all_profiles)
+        if not args.cli and src_handle.has_desktop:
+            try:
+                k_in = input("\nSession source: [1] Desktop Code sessions (default)  [2] Claude Code CLI sessions: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 130
+            use_cli = k_in in ("2", "cli", "c")
+        else:
+            use_cli = True
+        if not use_cli and src_handle.desk:
+            picked_desk = prompt_sessions(src_handle.desk, include_archived=False)[0]
+        else:
+            cpool = discover_cli_sessions(profiles, profile_filter=src_handle, quick=True)
+            if not cpool:
+                raise SystemExit(f"error: no CLI sessions found in '{src_handle.name}'.")
+            picked_cli = prompt_cli_sessions(cpool, f"CLI sessions in {ST.cyan(src_handle.label())}", single=True)[0]
+
+    assert src_handle is not None
+    if picked_desk is not None:
+        title = picked_desk.title
+        cli_sid = picked_desk.cli_session_id
+        old_cwd = picked_desk.cwd
+        transcript = find_cli_transcript(picked_desk.profile.projects_dir, cli_sid) if cli_sid else None
+        pids = find_running_pids(picked_desk)
+    else:
+        assert picked_cli is not None
+        title = picked_cli.title
+        cli_sid = picked_cli.cli_session_id
+        old_cwd = picked_cli.cwd
+        transcript = (picked_cli.slug, picked_cli.jsonl_path, picked_cli.subagent_dir)
+        pids = find_running_cli_pids(cli_sid)
+
+    raw_new_dir = args.new_dir
+    if not raw_new_dir:
+        if not is_tty:
+            raise SystemExit("error: specify <new-dir> when running non-interactively.")
+        print(f"\nCurrent working directory: {short_path(old_cwd) if old_cwd else '(unknown)'}")
+        try:
+            raw_new_dir = input("New working directory path: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 130
+        if not raw_new_dir:
+            print("Cancelled.")
+            return 0
+
+    new_path = Path(os.path.normpath(os.path.abspath(os.path.expanduser(raw_new_dir))))
+    new_cwd = str(new_path)
+    if not new_path.is_dir() and not args.force:
+        raise SystemExit(
+            f"error: target directory does not exist: {new_cwd}\n"
+            f"Create it first, or pass --force to relocate anyway."
+        )
+    if old_cwd and os.path.normpath(old_cwd) == new_cwd:
+        print(ST.yellow(f"Session '{title}' is already in {short_path(new_cwd)}."))
+        return 0
+
+    new_slug = encode_project_slug(new_cwd)
+    # Find ALL Desktop session entries in the same projects/ family pointing to this cliSessionId
+    # (or just the picked Desktop session if it has no cliSessionId / --single-profile)
+    affected_desk: List[DeskSession] = []
+    if picked_desk is not None and (args.single_profile or not cli_sid):
+        affected_desk = [picked_desk]
+    elif cli_sid:
+        src_proj_rp = os.path.realpath(src_handle.projects_dir) if src_handle.projects_dir.exists() else ""
+        for dp in profiles:
+            if not dp.account_uuid:
+                continue
+            if args.single_profile and picked_desk and dp.name != picked_desk.profile.name:
+                continue
+            if src_proj_rp and dp.projects_dir.exists() and os.path.realpath(dp.projects_dir) != src_proj_rp:
+                continue
+            for ds in load_sessions(dp, include_archived=True):
+                if ds.cli_session_id == cli_sid:
+                    affected_desk.append(ds)
+        if picked_desk and all(d.json_path != picked_desk.json_path for d in affected_desk):
+            affected_desk.insert(0, picked_desk)
+
+    print(f"\n{ST.bold('Plan: RELOCATE session working directory')}")
+    print(f"  Session  : {ST.bold(title)}  {ST.dim(cli_sid or (picked_desk.session_id if picked_desk else ''))}")
+    print(f"  Old CWD  : {short_path(old_cwd) if old_cwd else '(unknown)'}")
+    print(f"  New CWD  : {ST.cyan(short_path(new_cwd))}")
+    if not new_path.is_dir():
+        print(f"  {ST.yellow('Note     : target directory does not currently exist on disk (--force)')}")
+
+    dst_jsonl: Optional[Path] = None
+    dst_sub: Optional[Path] = None
+    will_move_transcript = False
+    if transcript:
+        old_slug, src_jsonl, src_sub = transcript
+        dst_proj_dir = src_jsonl.parent.parent / new_slug
+        dst_jsonl = dst_proj_dir / src_jsonl.name
+        dst_sub = (dst_proj_dir / src_sub.name) if src_sub else None
+        will_move_transcript = os.path.realpath(src_jsonl.parent) != os.path.realpath(dst_proj_dir)
+        extra = " + subagents" if src_sub else ""
+        if will_move_transcript:
+            print(f"  CLI Move : {old_slug}/{src_jsonl.name}{extra} -> {new_slug}/")
+        else:
+            print(f"  CLI Move : already under {new_slug}/")
+        rw_note = " + rewrite old cwd records" if args.rewrite_cwd else ""
+        print(f"  JSONL    : append native `relocated` record{rw_note}")
+        if will_move_transcript and dst_jsonl.exists():
+            print(f"  {ST.yellow(f'Conflict : destination {new_slug}/{src_jsonl.name} already exists (requires --force)')}")
+    else:
+        print(f"  CLI Move : {ST.yellow('no local .jsonl transcript found (Desktop metadata only)')}")
+
+    if affected_desk:
+        labels = ", ".join(f"{d.profile.name}:{d.session_id[:14]}" for d in affected_desk)
+        print(f"  Desktop  : update cwd, originCwd, folderPlace, cwdMoves on {len(affected_desk)} entry/entries ({labels})")
+        if any(d.raw.get("worktreePath") or d.raw.get("gitAnchors") for d in affected_desk):
+            print("  Cleanup  : clear old gitAnchors / worktreePath metadata so Desktop re-anchors cleanly")
+
+    if pids:
+        print(f"  {ST.red('WARNING  : session appears active in running Claude PID(s): ' + ', '.join(str(p) for p in pids))}")
+
+    if args.dry_run:
+        print(f"\n{ST.dim('[dry-run] No changes made.')}")
+        return 0
+    if pids and not args.force:
+        raise SystemExit(
+            f"error: refusing to relocate active session (running Claude PID {', '.join(str(p) for p in pids)}).\n"
+            f"Stop the session first, or pass --force."
+        )
+    if transcript and will_move_transcript and dst_jsonl and dst_jsonl.exists() and not args.force:
+        raise SystemExit(f"error: destination transcript already exists: {dst_jsonl} (pass --force to overwrite).")
+
+    if not args.yes:
+        if not is_tty:
+            raise SystemExit("error: pass --yes to confirm in non-interactive mode (or --dry-run to preview).")
+        if not confirm(f"Relocate '{title}' to {short_path(new_cwd)}?"):
+            print("Cancelled.")
+            return 0
+
+    # 1. Move CLI transcript + subagent dir and append native relocated record
+    if transcript and dst_jsonl is not None:
+        _, src_jsonl, src_sub = transcript
+        dst_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        if will_move_transcript:
+            shutil.copy2(src_jsonl, dst_jsonl)
+            if src_sub and dst_sub is not None:
+                if dst_sub.exists():
+                    shutil.rmtree(dst_sub)
+                shutil.copytree(src_sub, dst_sub)
+        target_jsonl = dst_jsonl if will_move_transcript else src_jsonl
+        _append_relocated_record(
+            target_jsonl,
+            cli_sid,
+            new_cwd,
+            old_cwd=old_cwd,
+            rewrite_cwd=bool(args.rewrite_cwd),
+        )
+        if will_move_transcript:
+            if src_jsonl.exists():
+                src_jsonl.unlink()
+            if src_sub and src_sub.exists():
+                shutil.rmtree(src_sub)
+
+    # 2. Update affected Desktop local_*.json files
+    now_ms = int(time.time() * 1000)
+    real_new = os.path.realpath(new_cwd) if new_path.exists() else new_cwd
+    for ds in affected_desk:
+        payload = json.loads(json.dumps(ds.raw))
+        payload["cwd"] = new_cwd
+        payload["originCwd"] = new_cwd
+        payload["folderPlace"] = {"cwd": new_cwd, "realPath": real_new}
+        moves = payload.get("cwdMoves")
+        if not isinstance(moves, list):
+            moves = []
+        moves.append({"at": now_ms, "directory": new_cwd})
+        payload["cwdMoves"] = moves
+        for stale_k in ("gitAnchors", "gitAnchorsFolderRealpath", "gitAnchorsLookupOnly", "worktreePath", "worktreeName", "sourceRepo", "sourceBranch"):
+            payload.pop(stale_k, None)
+        atomic_write_json(ds.json_path, payload, indent=None, mode=0o600)
+
+    print(f"\n{ST.green(f'Done! Relocated {title!r} -> {short_path(new_cwd)}.')}")
+    if cli_sid:
+        cmd_str, _, _ = _format_cli_resume_command(cli_sid, new_cwd, src_handle, detect_os_name())
+        print(ST.dim(f"CLI resume : {cmd_str}"))
+    if affected_desk:
+        print(ST.dim("Desktop    : Reload (Cmd+R / Ctrl+R) or reopen Claude Desktop to see the updated folder."))
     return 0
 
 
@@ -3687,24 +6019,518 @@ def cmd_bridge_reattach(args: argparse.Namespace) -> int:
     return 0
 
 
-def run_bridge_wizard(dry_run: bool = False) -> int:
-    """Interactive submenu for inspecting, rewriting, and reattaching bridge-pointer.json files."""
+@dataclass
+class BrokenBridgeItem:
+    path: Path                        # target bridge-pointer.json path (may not exist if missing_with_backup)
+    slug: str
+    cli_profiles: List[str]
+    primary_profile: str
+    primary_cli_dir: Path
+    issues: List[str]                 # e.g. corrupt_json, missing_with_backup, stale_pid, missing_dir, dead_dir, missing_ids, stale_continue, account_mismatch
+    pointer: Optional[BridgePointer]  # parsed BridgePointer if valid JSON existed
+    latest_valid_backup: Optional[Path]
+    backup_data: Optional[Dict[str, Any]]
+    inferred_cwd: str
+    local_transcripts: List[Path]     # top-level UUID .jsonl transcripts in the same project dir
+    jsonl_bridge_hint: Optional[Dict[str, Any]]  # latest bridge-session record from local .jsonl
+
+    @property
+    def repo_label(self) -> str:
+        if self.pointer:
+            return self.pointer.repo_label
+        if self.inferred_cwd:
+            return Path(self.inferred_cwd).name or self.inferred_cwd
+        return self.slug
+
+
+def _find_valid_bridge_backups(proj_dir: Path) -> List[Tuple[Path, Dict[str, Any]]]:
+    """Return valid parsed bridge-pointer.json.bak* files sorted newest first."""
+    baks = sorted(proj_dir.glob("bridge-pointer.json.bak*"), key=lambda p: p.stat().st_mtime, reverse=True)
+    out: List[Tuple[Path, Dict[str, Any]]] = []
+    for b in baks:
+        if not b.is_file():
+            continue
+        data = load_json_safe(b)
+        if isinstance(data, dict) and (data.get("sessionId") or data.get("environmentId") or data.get("dir")):
+            out.append((b, data))
+    return out
+
+
+def _find_jsonl_bridge_hints(proj_dir: Path) -> Tuple[List[Path], Optional[Dict[str, Any]]]:
+    """Find top-level UUID .jsonl transcripts and the most recent bridge-session record inside proj_dir."""
+    jsonls = sorted(
+        [p for p in proj_dir.glob("*.jsonl") if p.is_file() and UUID_RE.match(p.stem)],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    hint: Optional[Dict[str, Any]] = None
+    for jf in jsonls[:8]:
+        for line in reversed(_read_jsonl_sample_lines(jf, quick=True)):
+            if '"bridge-session"' not in line:
+                continue
+            try:
+                rec = json.loads(line.strip())
+            except Exception:
+                continue
+            if isinstance(rec, dict) and rec.get("type") == "bridge-session":
+                hint = rec
+                break
+        if hint:
+            break
+    return jsonls, hint
+
+
+def discover_broken_bridges(
+    profile_filter: Optional[str] = None,
+) -> Tuple[List[BrokenBridgeItem], Dict[str, Path], Dict[str, Dict[str, str]]]:
+    """Diagnose corrupt, missing-with-backup, stale, or broken Remote Control bridge pointers."""
+    pointers, cli_dirs, cli_meta = discover_bridge_pointers(profile_filter=profile_filter)
+    by_path: Dict[str, BridgePointer] = {os.path.realpath(p.path): p for p in pointers}
+
+    if profile_filter:
+        pf_name, _ = _resolve_cli_target_dir(profile_filter, cli_dirs)
+    else:
+        pf_name = None
+
+    real_proj_to_profiles: Dict[str, Tuple[Path, List[str]]] = {}
+    for pname, cdir in sorted(cli_dirs.items()):
+        pdir = cdir / "projects"
+        if not pdir.is_dir():
+            continue
+        rpath = os.path.realpath(pdir)
+        entry = real_proj_to_profiles.setdefault(rpath, (Path(rpath), []))
+        entry[1].append(pname)
+
+    # Map main checkout dirs for worktree CWD reconstruction
+    main_dirs_by_slug: Dict[str, str] = {}
+    for p in pointers:
+        if p.cwd and not p.is_worktree:
+            main_dirs_by_slug[p.slug] = p.cwd
+
+    items: List[BrokenBridgeItem] = []
+    seen_dirs: set = set()
+
+    for _, (real_pdir, pnames) in sorted(real_proj_to_profiles.items()):
+        if pf_name and pf_name not in pnames:
+            continue
+        if not real_pdir.is_dir():
+            continue
+        for proj_dir in sorted(real_pdir.iterdir()):
+            if not proj_dir.is_dir():
+                continue
+            rp_dir = os.path.realpath(proj_dir)
+            if rp_dir in seen_dirs:
+                continue
+            bp = proj_dir / "bridge-pointer.json"
+            valid_baks = _find_valid_bridge_backups(proj_dir)
+            has_bp = bp.exists()
+            if not has_bp and not valid_baks:
+                continue
+            seen_dirs.add(rp_dir)
+
+            slug = proj_dir.name
+            ptr = by_path.get(os.path.realpath(bp)) if has_bp else None
+            jsonls, jhint = _find_jsonl_bridge_hints(proj_dir)
+
+            primary = ptr.primary_profile if ptr else (pf_name if (pf_name and pf_name in pnames) else pnames[0])
+            inferred_cwd = ""
+            if ptr and ptr.cwd:
+                inferred_cwd = ptr.cwd
+            elif valid_baks and valid_baks[0][1].get("dir"):
+                inferred_cwd = str(valid_baks[0][1]["dir"])
+            if not inferred_cwd and WORKTREE_BRIDGE_MARKER in slug:
+                parent_slug, cse_suffix = slug.split(WORKTREE_BRIDGE_MARKER, 1)
+                parent_dir = main_dirs_by_slug.get(parent_slug, "")
+                if parent_dir:
+                    inferred_cwd = str(Path(parent_dir) / ".claude" / "worktrees" / f"bridge-cse_{cse_suffix}")
+            if not inferred_cwd:
+                inferred_cwd = _infer_cwd_from_jsonl(proj_dir)
+
+            issues: List[str] = []
+            if not has_bp and valid_baks:
+                issues.append("missing_with_backup")
+            elif has_bp and ptr is None:
+                issues.append("corrupt_json")
+            elif ptr is not None:
+                if not ptr.is_live:
+                    if not ptr.session_id or not ptr.environment_id:
+                        issues.append("missing_ids")
+                    if ptr.pid is not None or ptr.proc_start:
+                        issues.append("stale_pid")
+                    if not ptr.raw.get("dir"):
+                        issues.append("missing_dir")
+                    if inferred_cwd and not Path(inferred_cwd).is_dir():
+                        issues.append("dead_dir")
+                    if ptr.is_stale_for_continue:
+                        issues.append("stale_continue")
+                    try:
+                        age_h = (time.time() - bp.stat().st_mtime) / 3600.0
+                        if age_h > 4.0 and "stale_continue" not in issues:
+                            issues.append("stale_continue")
+                    except OSError:
+                        pass
+                    if ptr.account_mismatch:
+                        issues.append("account_mismatch")
+                    elif not ptr.account_uuid and cli_meta.get(primary, {}).get("accountUuid"):
+                        issues.append("missing_account")
+
+            if issues:
+                items.append(
+                    BrokenBridgeItem(
+                        path=bp,
+                        slug=slug,
+                        cli_profiles=list(pnames),
+                        primary_profile=primary,
+                        primary_cli_dir=cli_dirs[primary],
+                        issues=issues,
+                        pointer=ptr,
+                        latest_valid_backup=valid_baks[0][0] if valid_baks else None,
+                        backup_data=valid_baks[0][1] if valid_baks else None,
+                        inferred_cwd=inferred_cwd,
+                        local_transcripts=jsonls,
+                        jsonl_bridge_hint=jhint,
+                    )
+                )
+
+    return items, cli_dirs, cli_meta
+
+
+def _render_broken_bridges_table(items: Sequence[BrokenBridgeItem], numbered: bool = False) -> None:
+    if not items:
+        print(ST.green("  No broken Remote Control bridge pointers detected."))
+        return
+    for idx, it in enumerate(items, 1):
+        prefix = f"  {ST.bold(f'{idx:>2}')}. " if numbered else "  - "
+        sid = (it.pointer.session_id if it.pointer else (it.backup_data.get("sessionId") if it.backup_data else "")) or "(missing)"
+        iss_str = ", ".join(it.issues)
+        tr_note = f"  ({len(it.local_transcripts)} local transcript(s))" if it.local_transcripts else ""
+        print(f"{prefix}{ST.bold(it.repo_label)}  {ST.dim(sid)}  {ST.yellow('[' + iss_str + ']')}{ST.dim(tr_note)}")
+        print(f"      Profile : {ST.cyan(it.primary_profile)}   File: {short_path(str(it.path))}")
+        if it.inferred_cwd:
+            exists_tag = "" if Path(it.inferred_cwd).is_dir() else ST.red(" (MISSING ON DISK)")
+            print(f"      CWD     : {short_path(it.inferred_cwd)}{exists_tag}")
+
+
+def cmd_bridge_repair(args: argparse.Namespace, desk_profiles: Optional[Sequence[DeskProfile]] = None) -> int:
+    """Diagnose and repair/restore broken `claude remote-control` server session pointers."""
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    items, cli_dirs, cli_meta = discover_broken_bridges(profile_filter=args.profile)
+
+    if getattr(args, "json", False) and not args.target and not args.all_broken and not args.reset:
+        out = [
+            {
+                "path": str(it.path),
+                "slug": it.slug,
+                "profile": it.primary_profile,
+                "cliProfiles": it.cli_profiles,
+                "repo": it.repo_label,
+                "inferredCwd": it.inferred_cwd or None,
+                "issues": it.issues,
+                "latestValidBackup": str(it.latest_valid_backup) if it.latest_valid_backup else None,
+                "localTranscripts": [str(p) for p in it.local_transcripts],
+            }
+            for it in items
+        ]
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if not items and not args.target:
+        print(ST.green("No broken Remote Control bridge pointers found."))
+        return 0
+
+    selected: List[BrokenBridgeItem] = []
+    if args.all_broken:
+        selected = items
+    elif args.target:
+        q = args.target.strip().lower()
+        exp_q = os.path.realpath(os.path.expanduser(args.target)) if ("/" in args.target or "\\" in args.target or args.target.startswith("~")) else ""
+        matches = [
+            it for it in items
+            if (exp_q and (os.path.realpath(it.path) == exp_q or os.path.realpath(it.path.parent) == exp_q or (it.inferred_cwd and os.path.realpath(it.inferred_cwd) == exp_q)))
+            or q in it.slug.lower()
+            or q in it.repo_label.lower()
+            or (it.inferred_cwd and q in it.inferred_cwd.lower())
+            or (it.pointer and (it.pointer.session_id.lower().startswith(q) or it.pointer.environment_id.lower().startswith(q)))
+            or (it.backup_data and str(it.backup_data.get("sessionId") or "").lower().startswith(q))
+        ]
+        if not matches and args.reset:
+            # Allow --reset against a healthy/dead pointer that had no static JSON issues (e.g. server expired!)
+            all_ptrs, _, _ = discover_bridge_pointers(profile_filter=args.profile)
+            pm = _match_bridge_pointers(all_ptrs, args.target)
+            for p in pm:
+                jsonls, jhint = _find_jsonl_bridge_hints(p.path.parent)
+                baks = _find_valid_bridge_backups(p.path.parent)
+                matches.append(
+                    BrokenBridgeItem(
+                        path=p.path,
+                        slug=p.slug,
+                        cli_profiles=p.cli_profiles,
+                        primary_profile=p.primary_profile,
+                        primary_cli_dir=p.primary_cli_dir,
+                        issues=["reset_requested"],
+                        pointer=p,
+                        latest_valid_backup=baks[0][0] if baks else None,
+                        backup_data=baks[0][1] if baks else None,
+                        inferred_cwd=p.cwd,
+                        local_transcripts=jsonls,
+                        jsonl_bridge_hint=jhint,
+                    )
+                )
+        if not matches:
+            raise SystemExit(
+                f"error: no broken Remote Control pointer matched '{args.target}'.\n"
+                f"Run 'claudiply bridge list' or 'claudiply bridge repair --all' to inspect."
+            )
+        selected = matches
+    else:
+        if not is_tty:
+            print(f"{ST.bold('Broken / degraded Remote Control bridge pointers')} {ST.dim(f'({len(items)} found)')}")
+            _render_broken_bridges_table(items)
+            print(ST.dim("\nRun 'claudiply bridge repair <target> --yes' or '--all --yes' to repair, or '--reset' to archive expired pointers."))
+            return 0
+        print(f"\n{ST.bold('Broken / degraded Remote Control bridge pointers')} {ST.dim(f'({len(items)} found)')}")
+        _render_broken_bridges_table(items, numbered=True)
+        try:
+            pick = input(f"\nChoose item(s) to repair [1-{len(items)}, 'all', or q]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 130
+        if pick in ("q", "quit", ""):
+            return 0
+        if pick in ("a", "all"):
+            selected = items
+        else:
+            idxs = _parse_selection(pick, len(items))
+            if not idxs:
+                print(ST.yellow("Invalid selection."))
+                return 1
+            selected = [items[i - 1] for i in idxs]
+
+    # Resolve optional rescue-to-desktop profile
+    rescue_desk: Optional[DeskProfile] = None
+    if getattr(args, "rescue_to_desktop", None):
+        dp_list = list(desk_profiles) if desk_profiles is not None else discover_profiles()
+        rescue_desk = resolve_profile(args.rescue_to_desktop, dp_list)
+
+    target_prof_override = None
+    if args.profile:
+        target_prof_override, _ = _resolve_cli_target_dir(args.profile, cli_dirs)
+
+    # Build per-item repair actions
+    actions: List[Tuple[BrokenBridgeItem, str, Optional[Dict[str, Any]], List[str]]] = []
+    for it in selected:
+        if it.pointer and it.pointer.is_live and not args.force:
+            print(ST.yellow(f"  skip {it.repo_label}: remote-control PID {it.pointer.live_pids} is currently live (pass --force to override)"))
+            continue
+
+        eff_prof = target_prof_override or it.primary_profile
+        tmeta = cli_meta.get(eff_prof, {})
+
+        if args.reset:
+            steps = [
+                f"archive broken/expired {short_path(str(it.path))} -> bridge-pointer.json.bak-<timestamp> and remove active pointer",
+                "allows starting a fresh `claude remote-control` server cleanly in this directory",
+            ]
+            if it.local_transcripts:
+                steps.append(f"preserve {len(it.local_transcripts)} local CLI transcript(s) (printable resume / import-cli commands)")
+            actions.append((it, "reset", None, steps))
+            continue
+
+        # Repair / restore JSON payload
+        steps = []
+        base_data: Dict[str, Any]
+        if it.pointer is not None:
+            base_data = dict(it.pointer.raw)
+        elif it.backup_data is not None:
+            base_data = dict(it.backup_data)
+            steps.append(f"restore JSON from backup {it.latest_valid_backup.name if it.latest_valid_backup else ''}")
+        else:
+            base_data = {"source": "standalone"}
+            steps.append("reconstruct fresh bridge-pointer.json")
+
+        # Fill missing sessionId / environmentId from backup or flags
+        if args.session_id:
+            base_data["sessionId"] = args.session_id
+            steps.append(f"set sessionId -> {args.session_id}")
+        elif not base_data.get("sessionId") and it.backup_data and it.backup_data.get("sessionId"):
+            base_data["sessionId"] = it.backup_data["sessionId"]
+            steps.append(f"restore sessionId from backup ({base_data['sessionId']})")
+
+        if args.env_id:
+            base_data["environmentId"] = args.env_id
+            steps.append(f"set environmentId -> {args.env_id}")
+        elif not base_data.get("environmentId") and it.backup_data and it.backup_data.get("environmentId"):
+            base_data["environmentId"] = it.backup_data["environmentId"]
+            steps.append(f"restore environmentId from backup ({base_data['environmentId']})")
+
+        # Clear stale pid / procStart
+        if "pid" in base_data or "procStart" in base_data:
+            base_data.pop("pid", None)
+            base_data.pop("procStart", None)
+            steps.append("clear stale pid & procStart")
+
+        # Fix / backfill dir
+        if args.dir:
+            norm_dir = os.path.normpath(os.path.abspath(os.path.expanduser(args.dir)))
+            base_data["dir"] = norm_dir
+            steps.append(f"set dir -> {short_path(norm_dir)}")
+        elif not base_data.get("dir") and it.inferred_cwd:
+            base_data["dir"] = it.inferred_cwd
+            steps.append(f"backfill dir -> {short_path(it.inferred_cwd)}")
+
+        if not base_data.get("source"):
+            base_data["source"] = "standalone"
+
+        # Backfill or update account/machine identity
+        if args.update_account or not base_data.get("accountUuid"):
+            if tmeta.get("remoteControlMachineId"):
+                base_data["machineId"] = tmeta["remoteControlMachineId"]
+            if tmeta.get("accountUuid"):
+                base_data["accountUuid"] = tmeta["accountUuid"]
+            if tmeta.get("organizationUuid"):
+                base_data["organizationUuid"] = tmeta["organizationUuid"]
+            if tmeta.get("accountUuid") or tmeta.get("remoteControlMachineId"):
+                steps.append(f"sync machineId/accountUuid/organizationUuid from '{eff_prof}'")
+
+        if "stale_continue" in it.issues:
+            steps.append("refresh file mtime so `claude remote-control --continue` accepts pointer")
+
+        actions.append((it, "repair", base_data, steps))
+
+    if not actions:
+        print(ST.yellow("Nothing to repair."))
+        return 0
+
+    plan_verb = "RESET" if args.reset else "REPAIR"
+    print(f"\n{ST.bold(f'Plan: {plan_verb} {len(actions)} Remote Control pointer(s)')}")
+    for i, (it, kind, payload, steps) in enumerate(actions, 1):
+        prefix = f"\n  [{i}] " if len(actions) > 1 else "\n  "
+        print(f"{prefix}{ST.bold(it.repo_label)}  {ST.dim(short_path(str(it.path)))}")
+        print(f"      Issues  : {', '.join(it.issues)}")
+        for st_line in steps:
+            print(f"      Action  : {st_line}")
+        if payload is not None:
+            if not payload.get("sessionId"):
+                print(f"      {ST.yellow('Warning : no sessionId recovered (pass --session-id or use --reset to start fresh)')}")
+            pdir_str = str(payload.get("dir") or "")
+            if pdir_str and not Path(pdir_str).is_dir():
+                print(f"      {ST.red('Warning : dir does not exist on disk: ' + short_path(pdir_str) + ' (pass --dir <new-path>)')}")
+        if rescue_desk and it.local_transcripts:
+            print(f"      Rescue  : import {len(it.local_transcripts)} local transcript(s) -> {rescue_desk.label()} (Desktop)")
+
+    if args.dry_run:
+        print(f"\n{ST.dim('[dry-run] No files modified.')}")
+        return 0
+
+    if not args.yes:
+        if not is_tty:
+            raise SystemExit("error: pass --yes to confirm in non-interactive mode (or --dry-run to preview).")
+        if not confirm(f"Proceed with {'resetting' if args.reset else 'repairing'} {len(actions)} pointer(s)?"):
+            print("Cancelled.")
+            return 0
+
+    ts_tag = time.strftime("%Y%m%d-%H%M%S")
+    repaired_targets: List[str] = []
+    all_profiles_cache = discover_all_profiles(desk_profiles or discover_profiles())
+
+    for it, kind, payload, _ in actions:
+        if it.path.exists():
+            bak = it.path.parent / f"bridge-pointer.json.bak-{ts_tag}"
+            shutil.copy2(it.path, bak)
+        if kind == "reset":
+            if it.path.exists():
+                it.path.unlink()
+            print(f"\n{ST.green(f'Archived & cleared broken pointer for {it.repo_label}.')}")
+        else:
+            assert payload is not None
+            atomic_write_json(it.path, payload, indent=None, mode=0o600)
+            try:
+                os.utime(it.path, None)
+            except OSError:
+                pass
+            repaired_targets.append(str(payload.get("sessionId") or it.slug))
+            print(f"\n{ST.green(f'Repaired {short_path(str(it.path))}.')}")
+
+        # Print rescue info (or import to Desktop if --rescue-to-desktop)
+        if it.local_transcripts:
+            src_h = next((h for h in all_profiles_cache if h.name == (target_prof_override or it.primary_profile)), None)
+            if rescue_desk and src_h:
+                for jf in it.local_transcripts:
+                    cs = _parse_cli_session_meta(jf, src_h.name, src_h.cli_dir, it.cli_profiles, quick=False)
+                    plan_c2d = build_cli_to_desk_plan("link", cs, src_h, rescue_desk)
+                    if not plan_c2d.existing_desk_sid:
+                        execute_cli_to_desk_plan(plan_c2d, force=args.force)
+                        print(f"  {ST.green('Rescued')} {cs.cli_session_id[:8]} ({cs.title}) -> {rescue_desk.name} Desktop")
+            else:
+                print(f"  {ST.dim('Local transcript(s) in this directory (safe to resume locally or import to Desktop):')}")
+                for jf in it.local_transcripts[:5]:
+                    print(f"    - claudiply resume {jf.stem[:8]} --exec   |   claudiply import-cli {jf.stem[:8]}")
+
+    # Optional immediate reattach after repair
+    if not args.reset and repaired_targets and (args.exec or args.tmux is not None or getattr(args, "reattach", False)):
+        if len(repaired_targets) == 1:
+            ns = argparse.Namespace(
+                target=repaired_targets[0],
+                profile=args.profile,
+                repo="",
+                include_worktrees=False,
+                all_dead=False,
+                mode="auto",
+                tmux=args.tmux,
+                exec=args.exec,
+                dry_run=False,
+                yes=args.yes,
+                force=args.force,
+            )
+            return cmd_bridge_reattach(ns)
+        if args.tmux is not None:
+            ns = argparse.Namespace(
+                target=None,
+                profile=args.profile,
+                repo="",
+                include_worktrees=False,
+                all_dead=True,
+                mode="auto",
+                tmux=args.tmux,
+                exec=False,
+                dry_run=False,
+                yes=args.yes,
+                force=args.force,
+            )
+            return cmd_bridge_reattach(ns)
+
+    if not args.reset and repaired_targets:
+        print(ST.dim(f"\nNext: run 'claudiply bridge reattach {repaired_targets[0]} --exec' (or --tmux) to bring the server back up."))
+    return 0
+
+
+def run_bridge_wizard(dry_run: bool = False, desk_profiles: Optional[Sequence[DeskProfile]] = None) -> int:
+    """Interactive submenu for inspecting, rewriting, repairing, and reattaching bridge-pointer.json files."""
     os_name = detect_os_name()
     while True:
         pointers, cli_dirs, cli_meta = discover_bridge_pointers()
+        broken, _, _ = discover_broken_bridges()
         print()
-        print(f"{ST.bold('Remote Control bridge pointers')} {ST.dim(f'({len(pointers)} found)')}")
+        print(f"{ST.bold('Remote Control bridge pointers')} {ST.dim(f'({len(pointers)} found, {len(broken)} with issues)')}")
         print()
         _render_bridge_table(pointers)
-        if not pointers:
+        corrupt_or_missing = [b for b in broken if "corrupt_json" in b.issues or "missing_with_backup" in b.issues]
+        if corrupt_or_missing:
+            print(f"\n{ST.yellow(f'Broken / missing pointers ({len(corrupt_or_missing)} recoverable):')}")
+            _render_broken_bridges_table(corrupt_or_missing)
+        if not pointers and not broken:
             return 0
 
         dead_count = sum(1 for p in pointers if not p.is_live)
         print(f"\n{ST.bold('Remote Control actions')}")
-        print(f"  {ST.bold('1')}. Rewrite a bridge-pointer.json (sessionId / envId / account)")
-        print(f"  {ST.bold('2')}. Reattach a Remote Control session (or repo + worktrees)")
-        if dead_count:
-            print(f"  {ST.bold('3')}. Reattach all dead session(s) ({dead_count})")
+        if pointers:
+            print(f"  {ST.bold('1')}. Rewrite a bridge-pointer.json (sessionId / envId / account)")
+            print(f"  {ST.bold('2')}. Reattach a Remote Control session (or repo + worktrees)")
+            if dead_count:
+                print(f"  {ST.bold('3')}. Reattach all dead session(s) ({dead_count})")
+        if broken:
+            print(f"  {ST.bold('4')}. Repair / restore broken Remote Control server session(s) ({len(broken)})")
+        print(f"  {ST.bold('5')}. Reset an expired server pointer & rescue local transcripts")
         print(f"  {ST.bold('r')}. Refresh list")
         print(f"  {ST.bold('q')}. Back / quit")
 
@@ -3719,7 +6545,7 @@ def run_bridge_wizard(dry_run: bool = False) -> int:
         if choice in ("r", "refresh"):
             continue
 
-        if choice in ("1", "rewrite", "edit"):
+        if choice in ("1", "rewrite", "edit") and pointers:
             ns = argparse.Namespace(
                 target=None, profile=None, session_id=None, env_id=None,
                 dir=None, source=None, update_account=False, clear_pid=False,
@@ -3728,7 +6554,39 @@ def run_bridge_wizard(dry_run: bool = False) -> int:
             cmd_bridge_rewrite(ns)
             continue
 
-        if choice in ("2", "reattach", "attach", "restore") or (choice == "3" and dead_count):
+        if choice in ("4", "repair", "restore", "heal", "fix"):
+            ns = argparse.Namespace(
+                target=None, profile=None, dir=None, session_id=None, env_id=None,
+                update_account=False, all_broken=False, reset=False,
+                rescue_to_desktop=None, reattach=False, tmux=None, exec=False,
+                dry_run=dry_run, yes=False, force=False, json=False,
+            )
+            cmd_bridge_repair(ns, desk_profiles=desk_profiles)
+            continue
+
+        if choice in ("5", "reset", "rescue"):
+            pool_t = pointers
+            tgt: Optional[str] = None
+            if pool_t:
+                picked = _prompt_bridge_pointer(pool_t, "Which expired Remote Control pointer do you want to archive & reset?")
+                tgt = picked.session_id or picked.slug
+            elif broken:
+                tgt = broken[0].slug
+            rescue_prof: Optional[str] = None
+            dp_list = list(desk_profiles) if desk_profiles is not None else discover_profiles()
+            signed_dp = [p for p in dp_list if p.account_uuid]
+            if signed_dp and confirm("Also import local transcript(s) from that directory into Claude Desktop?"):
+                rescue_prof = prompt_profile("Target Claude Desktop profile", dp_list).name
+            ns = argparse.Namespace(
+                target=tgt, profile=None, dir=None, session_id=None, env_id=None,
+                update_account=False, all_broken=False, reset=True,
+                rescue_to_desktop=rescue_prof, reattach=False, tmux=None, exec=False,
+                dry_run=dry_run, yes=False, force=False, json=False,
+            )
+            cmd_bridge_repair(ns, desk_profiles=dp_list)
+            continue
+
+        if (choice in ("2", "reattach", "attach") or (choice == "3" and dead_count)) and pointers:
             all_dead = choice == "3"
             target_arg: Optional[str] = None
             inc_wt = False
@@ -3801,11 +6659,11 @@ def run_bridge_wizard(dry_run: bool = False) -> int:
         print(ST.yellow("  Please choose a valid option."))
 
 
-def cmd_bridge(args: argparse.Namespace) -> int:
+def cmd_bridge(args: argparse.Namespace, desk_profiles: Optional[Sequence[DeskProfile]] = None) -> int:
     action = getattr(args, "bridge_cmd", None)
     if action is None:
         if sys.stdin.isatty() and sys.stdout.isatty():
-            return run_bridge_wizard(dry_run=bool(getattr(args, "dry_run", False)))
+            return run_bridge_wizard(dry_run=bool(getattr(args, "dry_run", False)), desk_profiles=desk_profiles)
         args.profile = None
         args.repo = ""
         args.live = False
@@ -3822,8 +6680,10 @@ def cmd_bridge(args: argparse.Namespace) -> int:
         return cmd_bridge_list(args)
     if action in ("rewrite", "set", "edit"):
         return cmd_bridge_rewrite(args)
-    if action in ("reattach", "attach", "restore"):
+    if action in ("reattach", "attach"):
         return cmd_bridge_reattach(args)
+    if action in ("repair", "restore", "heal", "fix"):
+        return cmd_bridge_repair(args, desk_profiles=desk_profiles)
     raise SystemExit(f"error: unknown bridge subcommand '{action}'.")
 
 
@@ -4049,49 +6909,51 @@ def cmd_doctor(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int
 def run_wizard(profiles: Sequence[DeskProfile], dry_run: bool = False) -> int:
     print()
     render_profiles_table(profiles)
+    all_profiles = discover_all_profiles(profiles)
     signed_in_desk = [p for p in profiles if p.account_uuid]
     _, cli_dirs = discover_cli_accounts()
     has_removable = bool((set(cli_dirs.keys()) | {p.name for p in profiles}) - {"default"})
-    has_bridges = bool(discover_bridge_pointers()[0])
+    has_bridges = bool(discover_bridge_pointers()[0]) or bool(discover_broken_bridges()[0])
 
     print(f"\n{ST.bold('What would you like to do?')}")
     actions: Dict[str, Tuple[str, str]] = {}
     idx = 1
 
-    if len(signed_in_desk) < 2:
-        if profiles or cli_dirs:
-            print(ST.dim("  Tip: Create a second profile to move, copy, or sync sessions across accounts.\n"))
-        actions[str(idx)] = ("new", "Create a new Claude profile (CLI + Desktop)")
+    if len(all_profiles) >= 2:
+        actions[str(idx)] = ("move", "Move session(s) across profiles or CLI <-> Desktop")
         idx += 1
-        if len(signed_in_desk) == 1:
-            actions[str(idx)] = ("list", "Browse / search sessions")
-            idx += 1
-        if has_removable:
-            actions[str(idx)] = ("remove", "Remove a profile")
-            idx += 1
-        if has_bridges:
-            actions[str(idx)] = ("bridge", "Manage Remote Control bridge pointers (list / rewrite / reattach)")
-            idx += 1
-        actions[str(idx)] = ("doctor", "Run health check (doctor)")
+        actions[str(idx)] = ("copy", "Copy (clone) session(s) across profiles or CLI <-> Desktop")
         idx += 1
-    else:
-        actions[str(idx)] = ("move", "Move session(s) to another profile/account")
+    elif len(all_profiles) == 1:
+        print(ST.dim("  Tip: Create a second profile to move, copy, or sync sessions across accounts.\n"))
+        actions[str(idx)] = ("copy", "Copy (clone) a session")
         idx += 1
-        actions[str(idx)] = ("copy", "Copy (clone) session(s) to another profile/account")
+
+    if signed_in_desk:
+        actions[str(idx)] = ("import-cli", "Import a Claude Code CLI session into Claude Desktop (CLI -> Desktop)")
         idx += 1
+    if all_profiles:
+        actions[str(idx)] = ("resume", "Resume a Desktop or CLI session in Claude Code CLI (Desktop/CLI -> CLI)")
+        idx += 1
+        actions[str(idx)] = ("relocate", "Change a session's working directory (relocate CWD)")
+        idx += 1
+    if len(signed_in_desk) >= 2:
         actions[str(idx)] = ("sync", "Sync Desktop Code sessions between two profiles")
         idx += 1
-        actions[str(idx)] = ("new", "Create a new Claude profile (CLI + Desktop)")
+
+    actions[str(idx)] = ("new", "Create a new Claude profile (CLI + Desktop)")
+    idx += 1
+    if has_removable:
+        actions[str(idx)] = ("remove", "Remove a profile")
         idx += 1
-        if has_removable:
-            actions[str(idx)] = ("remove", "Remove a profile")
-            idx += 1
-        actions[str(idx)] = ("bridge", "Manage Remote Control bridge pointers (list / rewrite / reattach)")
+    if has_bridges or len(signed_in_desk) >= 2:
+        actions[str(idx)] = ("bridge", "Manage / repair Remote Control server sessions (list / rewrite / repair / reattach)")
         idx += 1
-        actions[str(idx)] = ("list", "Browse / search sessions")
+    if all_profiles:
+        actions[str(idx)] = ("list", "Browse / search sessions (Desktop & CLI)")
         idx += 1
-        actions[str(idx)] = ("doctor", "Run health check (doctor)")
-        idx += 1
+    actions[str(idx)] = ("doctor", "Run health check (doctor)")
+    idx += 1
 
     for k, (_, label) in actions.items():
         print(f"  {ST.bold(k)}. {label}")
@@ -4110,15 +6972,38 @@ def run_wizard(profiles: Sequence[DeskProfile], dry_run: bool = False) -> int:
     if selected_act in ("move", "m"):
         ns = argparse.Namespace(
             session=None, to_profile=None, from_profile=None,
+            cli=False, to_cli=False,
             dry_run=dry_run, yes=False, force=False, all=False,
         )
         return cmd_transfer("move", ns, profiles)
     if selected_act in ("copy", "c"):
         ns = argparse.Namespace(
             session=None, to_profile=None, from_profile=None,
+            cli=False, to_cli=False,
             dry_run=dry_run, yes=False, force=False, all=False,
         )
         return cmd_transfer("copy", ns, profiles)
+    if selected_act in ("import-cli", "promote", "to-desktop", "i"):
+        ns = argparse.Namespace(
+            session=None, to_profile=None, from_profile=None,
+            copy=False, move=False, title=None, unlinked=True,
+            dry_run=dry_run, yes=False, force=False,
+        )
+        return cmd_import_cli(ns, profiles)
+    if selected_act in ("resume", "to-cli", "open-cli"):
+        ns = argparse.Namespace(
+            session=None, from_profile=None, as_profile=None,
+            cli=False, transfer=None, tmux=None, exec=False,
+            dry_run=dry_run, yes=False, force=False,
+        )
+        return cmd_resume(ns, profiles)
+    if selected_act in ("relocate", "mv-cwd", "rehome"):
+        ns = argparse.Namespace(
+            session=None, new_dir=None, from_profile=None,
+            cli=False, rewrite_cwd=False, single_profile=False,
+            dry_run=dry_run, yes=False, force=False,
+        )
+        return cmd_relocate(ns, profiles)
     if selected_act in ("sync", "share", "s"):
         ns = argparse.Namespace(
             profile_a=None, profile_b=None,
@@ -4142,17 +7027,36 @@ def run_wizard(profiles: Sequence[DeskProfile], dry_run: bool = False) -> int:
         )
         return cmd_remove_profile(ns, profiles)
     if selected_act in ("list", "l"):
-        prof = prompt_profile("Which profile do you want to browse?", profiles)
-        picked = prompt_sessions(prof)
-        if picked:
-            ns = argparse.Namespace(session=picked[0].session_id, from_profile=prof.name, json=False)
-            print()
-            return cmd_show(ns, profiles)
+        prof = prompt_any_profile("Which profile do you want to browse?", all_profiles)
+        browse_cli = prof.is_cli_only
+        if prof.has_desktop and prof.projects_dir.is_dir():
+            try:
+                k_in = input("\nBrowse: [1] Desktop Code sessions (default)  [2] Claude Code CLI sessions: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 130
+            browse_cli = k_in in ("2", "cli", "c")
+        if browse_cli:
+            cpool = discover_cli_sessions(profiles, profile_filter=prof, quick=True)
+            if not cpool:
+                print(ST.dim(f"No CLI sessions found in '{prof.name}'."))
+                return 0
+            picked_c = prompt_cli_sessions(cpool, f"CLI sessions in {ST.cyan(prof.label())}", single=True)
+            if picked_c:
+                ns = argparse.Namespace(session=picked_c[0].cli_session_id, from_profile=prof.name, cli=True, json=False)
+                print()
+                return cmd_show(ns, profiles)
+        elif prof.desk:
+            picked = prompt_sessions(prof.desk)
+            if picked:
+                ns = argparse.Namespace(session=picked[0].session_id, from_profile=prof.name, cli=False, json=False)
+                print()
+                return cmd_show(ns, profiles)
     if selected_act in ("doctor", "doc", "d"):
         ns = argparse.Namespace(strict=False, json=False, desk_root=None)
         return cmd_doctor(ns, profiles)
     if selected_act in ("bridge", "rc"):
-        return run_bridge_wizard(dry_run=dry_run)
+        return run_bridge_wizard(dry_run=dry_run, desk_profiles=profiles)
     return 0
 
 
@@ -4163,25 +7067,27 @@ def run_wizard(profiles: Sequence[DeskProfile], dry_run: bool = False) -> int:
 def build_parser() -> argparse.ArgumentParser:
     epilog = """examples:
   claudiply                                  Interactive wizard
-  claudiply new-profile                      Guided new-profile setup (CLI + Desktop)
   claudiply new-profile work2 work           Create 'work2' mapped onto 'work'
   claudiply new-profile sandbox --standalone Create a completely isolated profile
   claudiply remove-profile work2             Remove 'work2' safely (keeps shared base data)
   claudiply profiles                         List all CLI & Desktop profiles
-  claudiply list work --search "auth"        Search sessions in 'work'
-  claudiply show local_a1b2c3d4              Inspect a session
-  claudiply move "auth refactor" work2 --from work
+  claudiply list work --search "auth"        Search Desktop sessions in 'work'
+  claudiply list --cli --unlinked            List CLI sessions not yet in Claude Desktop
+  claudiply show local_a1b2c3d4              Inspect a Desktop or CLI session
+  claudiply move "auth refactor" work2       Move a session across profiles or CLI <-> Desktop
   claudiply copy a1b2c3d4 personal --dry-run Preview cloning a session to 'personal'
-  claudiply sync work work2                  Two-way sync all Desktop Code sessions
+  claudiply import-cli a1b2c3d4 work         Promote a CLI session into 'work' Desktop sidebar
+  claudiply resume local_a1b2c3d4 --exec     Continue a Desktop session in Claude Code CLI
+  claudiply relocate a1b2c3d4 ~/new-repo     Move a session to a new working directory
   claudiply sync work work2 --watch          Keep Desktop sidebars in sync live
   claudiply bridge list                      List Remote Control bridge-pointer.json files
-  claudiply bridge rewrite myrepo --session-id session_... --env-id env_...
+  claudiply bridge repair --all              Repair corrupt/stale Remote Control pointers
   claudiply bridge reattach myrepo --tmux    Reattach Remote Control session(s) via tmux
   claudiply doctor                           Check for broken links or config issues"""
 
     parser = argparse.ArgumentParser(
         prog="claudiply",
-        description="Create Claude profiles and inspect, move, copy, or sync Claude Code Desktop sessions.",
+        description="Multiply Claude CLI & Desktop profiles and move, copy, import, resume, relocate, sync, or repair sessions.",
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -4249,31 +7155,84 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof = sub.add_parser("profiles", aliases=["p"], help="List discovered Claude CLI & Desktop profiles")
     p_prof.add_argument("--json", action="store_true", help="Output JSON")
 
-    p_list = sub.add_parser("list", aliases=["ls"], help="List Desktop Code sessions")
+    p_list = sub.add_parser("list", aliases=["ls"], help="List Desktop Code and/or Claude Code CLI sessions")
     p_list.add_argument("profile", nargs="?", help="Profile name (omit to list across all profiles)")
+    p_list.add_argument("--cli", action="store_true", help="List Claude Code CLI (.jsonl) sessions instead of Desktop")
+    p_list.add_argument("--source", choices=["desktop", "cli", "all"], default=None, help="Session source: desktop (default), cli, or all")
+    p_list.add_argument("--unlinked", action="store_true", help="With --cli, show only sessions not linked in any Desktop profile")
     p_list.add_argument("-s", "--search", default="", help="Filter by title, repo, or session ID")
     p_list.add_argument("--repo", default="", help="Filter by repo name or path substring")
-    p_list.add_argument("-a", "--all", action="store_true", help="Include archived sessions")
+    p_list.add_argument("-a", "--all", action="store_true", help="Include archived Desktop sessions")
     p_list.add_argument("-l", "--limit", type=int, default=25, help="Max sessions to display (0 = unlimited, default: 25)")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
 
-    p_show = sub.add_parser("show", aliases=["info"], help="Inspect details of a single session")
+    p_show = sub.add_parser("show", aliases=["info"], help="Inspect details of a Desktop or CLI session")
     p_show.add_argument("session", help="Session ID (full or prefix), CLI ID, or title substring")
     p_show.add_argument("--from", dest="from_profile", default=None, help="Source profile name")
+    p_show.add_argument("--cli", action="store_true", help="Inspect as a Claude Code CLI (.jsonl) session")
     p_show.add_argument("--json", action="store_true", help="Output JSON")
 
     for name, aliases, help_txt in (
-        ("move", ["mv"], "Move session(s) from one profile/account to another"),
-        ("copy", ["cp"], "Copy (clone) session(s) independently to another profile/account"),
+        ("move", ["mv"], "Move session(s) across profiles/accounts or between CLI and Desktop"),
+        ("copy", ["cp"], "Copy (clone) session(s) independently across profiles/accounts or CLI <-> Desktop"),
     ):
         p_tr = sub.add_parser(name, aliases=aliases, help=help_txt)
         p_tr.add_argument("session", nargs="?", help="Session ID, CLI ID, or title substring (omit for interactive picker)")
         p_tr.add_argument("to_profile", nargs="?", help="Destination profile name (omit to choose interactively)")
         p_tr.add_argument("--from", dest="from_profile", default=None, help="Source profile name")
-        p_tr.add_argument("-a", "--all", action="store_true", help="Include archived sessions in interactive picker")
+        p_tr.add_argument("--cli", action="store_true", help="Pick/match source from Claude Code CLI (.jsonl) sessions")
+        p_tr.add_argument("--to-cli", action="store_true", help="Transfer to destination CLI projects/ only (no Desktop wrapper)")
+        p_tr.add_argument("-a", "--all", action="store_true", help="Include archived Desktop sessions in interactive picker")
         p_tr.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview plan without modifying files")
         p_tr.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
         p_tr.add_argument("-f", "--force", action="store_true", help="Overwrite existing destination or move active session")
+
+    p_imp = sub.add_parser(
+        "import-cli",
+        aliases=["promote", "to-desktop"],
+        help="Promote/import Claude Code CLI session(s) into a Claude Desktop Code sidebar",
+    )
+    p_imp.add_argument("session", nargs="?", help="CLI session UUID/prefix or title substring (omit for interactive picker)")
+    p_imp.add_argument("to_profile", nargs="?", help="Target Claude Desktop profile (default: matching profile or picker)")
+    p_imp.add_argument("--from", dest="from_profile", default=None, help="Source CLI profile name")
+    p_imp.add_argument("--copy", action="store_true", help="Clone transcript with a fresh UUID instead of linking in place")
+    p_imp.add_argument("--move", action="store_true", help="Move transcript when crossing isolated projects/ folders (deletes source)")
+    p_imp.add_argument("--title", default=None, help="Override title shown in Claude Desktop sidebar (single session)")
+    p_imp.add_argument("--unlinked", action="store_true", help="In interactive picker, show only CLI sessions not yet in Desktop")
+    p_imp.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview plan without modifying files")
+    p_imp.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+    p_imp.add_argument("-f", "--force", action="store_true", help="Allow duplicate sidebar entry or move active session")
+
+    p_res = sub.add_parser(
+        "resume",
+        aliases=["to-cli", "open-cli"],
+        help="Resume any Desktop Code or CLI session directly in Claude Code CLI",
+    )
+    p_res.add_argument("session", nargs="?", help="Desktop or CLI session ID/prefix or title (omit for interactive picker)")
+    p_res.add_argument("--from", dest="from_profile", default=None, help="Source profile name")
+    p_res.add_argument("--as", "-p", "--profile", dest="as_profile", default=None, help="Run Claude Code CLI under a different profile/account")
+    p_res.add_argument("--cli", action="store_true", help="Match against CLI (.jsonl) sessions directly")
+    p_res.add_argument("--transfer", choices=["copy", "move"], default=None, help="If --as has an isolated projects/ folder, copy or move transcript there first")
+    p_res.add_argument("--tmux", nargs="?", const="claudiply-cli", default=None, metavar="SESSION", help="Launch inside a tmux window (default session: claudiply-cli)")
+    p_res.add_argument("--exec", action="store_true", help="Replace current shell with `claude --resume <id>`")
+    p_res.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Print resume command without modifying files or launching")
+    p_res.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+    p_res.add_argument("-f", "--force", action="store_true", help="Proceed with move/transfer even if session appears active")
+
+    p_rel = sub.add_parser(
+        "relocate",
+        aliases=["mv-cwd", "rehome"],
+        help="Change the working directory (CWD) of a Desktop Code or CLI session",
+    )
+    p_rel.add_argument("session", nargs="?", help="Desktop or CLI session ID/prefix or title (omit for interactive picker)")
+    p_rel.add_argument("new_dir", nargs="?", help="New working directory path")
+    p_rel.add_argument("--from", dest="from_profile", default=None, help="Source profile name")
+    p_rel.add_argument("--cli", action="store_true", help="Match against CLI (.jsonl) sessions directly")
+    p_rel.add_argument("--rewrite-cwd", action="store_true", help="Also rewrite historical cwd fields inside the .jsonl transcript (in addition to appending native `relocated` record)")
+    p_rel.add_argument("--single-profile", action="store_true", help="Only update the matched Desktop profile (do not update sibling synced Desktop profiles)")
+    p_rel.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview relocation plan without modifying files")
+    p_rel.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+    p_rel.add_argument("-f", "--force", action="store_true", help="Allow non-existent directory, overwrite collision, or relocate active session")
 
     p_sync = sub.add_parser(
         "sync",
@@ -4298,7 +7257,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bridge = sub.add_parser(
         "bridge",
         aliases=["rc"],
-        help="Inspect, rewrite, and reattach Remote Control bridge-pointer.json sessions",
+        help="Inspect, rewrite, repair/restore, and reattach Remote Control bridge-pointer.json sessions",
     )
     b_sub = p_bridge.add_subparsers(dest="bridge_cmd")
 
@@ -4324,7 +7283,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
     p_br.add_argument("-f", "--force", action="store_true", help="Rewrite even if a remote-control process appears live")
 
-    p_ba = b_sub.add_parser("reattach", aliases=["attach", "restore"], help="Reattach Remote Control session(s) from the shell")
+    p_ba = b_sub.add_parser("reattach", aliases=["attach"], help="Reattach Remote Control session(s) from the shell")
     p_ba.add_argument("target", nargs="?", help="Repo path/name, slug, or session ID prefix")
     p_ba.add_argument("-p", "--profile", default=None, help="CLI profile to run claude remote-control under")
     p_ba.add_argument("-r", "--repo", default="", help="Filter by repo path or slug substring")
@@ -4336,6 +7295,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_ba.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Print commands without launching")
     p_ba.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
     p_ba.add_argument("-f", "--force", action="store_true", help="Include already-live sessions or proceed with missing CWDs")
+
+    p_bf = b_sub.add_parser(
+        "repair",
+        aliases=["restore", "heal", "fix"],
+        help="Diagnose & restore broken `claude remote-control` server sessions (corrupt/missing JSON, stale PIDs, >4h cutoff, or reset & rescue)",
+    )
+    p_bf.add_argument("target", nargs="?", help="Path to bridge-pointer.json, repo path/name, slug, or session ID prefix")
+    p_bf.add_argument("-p", "--profile", default=None, help="CLI profile to target / sync account identity from")
+    p_bf.add_argument("--all", dest="all_broken", action="store_true", help="Repair all broken/degraded Remote Control pointers")
+    p_bf.add_argument("--dir", default=None, help="Fix/override repo working directory path")
+    p_bf.add_argument("--session-id", default=None, help="Supply or override sessionId (session_...)")
+    p_bf.add_argument("--env-id", default=None, help="Supply or override environmentId (env_...)")
+    p_bf.add_argument("--update-account", action="store_true", help="Sync machineId, accountUuid, and organizationUuid from profile's .claude.json")
+    p_bf.add_argument("--reset", action="store_true", help="Archive an expired/broken pointer to .bak-* and clear it so a fresh server can start (prints transcript rescue commands)")
+    p_bf.add_argument("--rescue-to-desktop", default=None, metavar="PROFILE", help="Also import local .jsonl transcripts from the broken bridge dir into this Desktop profile")
+    p_bf.add_argument("--reattach", action="store_true", help="Print reattach command(s) immediately after repairing")
+    p_bf.add_argument("--tmux", nargs="?", const="claudiply-rc", default=None, metavar="SESSION", help="Reattach repaired pointer(s) inside a detached tmux session")
+    p_bf.add_argument("--exec", action="store_true", help="Reattach repaired pointer immediately in this terminal (single target)")
+    p_bf.add_argument("--json", action="store_true", help="Output JSON diagnostics of broken pointers (when no target/--all)")
+    p_bf.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview repair plan without modifying files")
+    p_bf.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+    p_bf.add_argument("-f", "--force", action="store_true", help="Proceed even if pointer appears live")
 
     p_doc = sub.add_parser("doctor", aliases=["check"], help="Check for broken links, ENOTDIR symlink traps, and launcher issues")
     p_doc.add_argument("--strict", action="store_true", help="Exit non-zero on warnings as well as errors")
@@ -4379,12 +7360,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_transfer("move", args, profiles)
     if args.cmd in ("copy", "cp"):
         return cmd_transfer("copy", args, profiles)
+    if args.cmd in ("import-cli", "promote", "to-desktop"):
+        return cmd_import_cli(args, profiles)
+    if args.cmd in ("resume", "to-cli", "open-cli"):
+        return cmd_resume(args, profiles)
+    if args.cmd in ("relocate", "mv-cwd", "rehome"):
+        return cmd_relocate(args, profiles)
     if args.cmd in ("sync", "share"):
         return cmd_sync(args, profiles)
     if args.cmd == "unshare":
         return cmd_unshare(args, profiles)
     if args.cmd in ("bridge", "rc"):
-        return cmd_bridge(args)
+        return cmd_bridge(args, desk_profiles=profiles)
     if args.cmd in ("doctor", "check"):
         return cmd_doctor(args, profiles)
 

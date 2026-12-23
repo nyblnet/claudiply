@@ -1,8 +1,8 @@
 # claudiply
 
-**Multiply your Claude Code CLI and Claude Desktop profiles — without duplicating your setup or losing your sessions.**
+**Multiply your Claude Code CLI and Claude Desktop profiles — and move, clone, sync, import, resume, relocate, or repair sessions across accounts and interfaces.**
 
-`claudiply` lets you run multiple Claude accounts side by side on one machine (separate work seats, work + personal, or backup accounts when you hit a usage limit) while sharing `CLAUDE.md`, `settings.json`, skills, plugins, prompt history, and project memory. It also inspects, moves, clones, and two-way syncs Claude Code Desktop sessions between profiles, and lets you inspect, rewrite, or reattach Remote Control `bridge-pointer.json` sessions right from your shell.
+`claudiply` lets you run multiple Claude accounts side by side on one machine (separate work seats, work + personal, or backup accounts when you hit a usage limit) while sharing `CLAUDE.md`, `settings.json`, skills, plugins, prompt history, and project memory. It moves and clones sessions seamlessly across **Desktop ↔ Desktop**, **CLI → Desktop**, **Desktop → CLI**, and **CLI ↔ CLI** (even across isolated accounts), changes session working directories cleanly, and inspects, rewrites, repairs, or reattaches Remote Control (`claude remote-control`) server sessions right from your shell.
 
 - **Zero runtime dependencies** — pure Python 3.9+ standard library (`src/claudiply/cli.py` even runs standalone as a single file).
 - **Interactive TUI + scriptable CLI** — run `claudiply` for guided menus, or script every action with `--dry-run`, `--yes`, and `--json`.
@@ -12,13 +12,13 @@
 
 ## Why `claudiply`?
 
-Running more than one Claude account on the same machine sounds simple until you hit Claude Desktop's undocumented traps:
+Running more than one Claude account—or switching between Claude Code CLI, Claude Desktop, and Remote Control—sounds simple until you hit Claude's undocumented traps:
 
 1. **No duplicated skills, plugins, or project history.** Map a secondary profile (`work2`) onto an existing one (`work`) so `CLAUDE.md`, `settings.json`, `skills/`, `plugins/`, `projects/`, and `history.jsonl` stay unified while OAuth credentials and usage limits stay completely separate—or create a `--standalone` profile for full isolation.
 2. **Dodges Claude Desktop's `CLAUDE_CONFIG_DIR` symlink refusal.** Claude Desktop refuses to launch child sessions if `$CLAUDE_CONFIG_DIR/projects` is a symlink. `claudiply` automatically points Desktop launchers at the real, non-symlinked base config directory while giving each CLI launcher its own isolated `CLAUDE_CONFIG_DIR`—and `claudiply doctor` catches misconfigured launchers for you.
 3. **Dodges Claude Desktop's `ENOTDIR` save failure.** Symlinking `claude-code-sessions/` breaks Claude Desktop on save (`O_DIRECTORY | O_NOFOLLOW`). Instead, `claudiply sync` keeps real session directories in two-way sync (with optional `--watch` live mirroring, deletion tombstones, and automatic migration of legacy symlinks).
-4. **Move or clone sessions across accounts cleanly.** Transfer Desktop Code sessions, CLI `.jsonl` transcripts, subagent logs, `side-session-notes/`, and `git-worktrees.json` leases across profiles—automatically stripping account-bound connector and bridge fields so nothing breaks in the target account.
-5. **Shell recovery for Remote Control bridges.** Discover every `bridge-pointer.json` across profiles (including sibling `bridge-cse_*` worktrees), safely rewrite pointers with timestamped `.bak-*` backups, and batch-reattach dead sessions via `--exec` or `tmux`.
+4. **Universal session movement (Desktop ↔ CLI, same or cross-account).** Move or clone sessions between Desktop profiles, promote bare CLI `.jsonl` sessions into Claude Desktop (`import-cli`), jump straight from any Desktop session into Claude Code CLI (`resume`), or relocate a session to a new working directory (`relocate`)—automatically stripping account-bound connector and `bridge-session` records when crossing accounts.
+5. **Restore & reattach broken `claude remote-control` server sessions.** Recover corrupted or deleted `bridge-pointer.json` files from `.bak-*` backups, clear stale crashed PIDs, backfill missing worktree `dir` fields, refresh stale `>4h` `--continue` pointers, reset expired server pointers while rescuing local transcripts into CLI or Desktop, and batch-reattach dead bridges via `--exec` or `tmux`.
 
 ---
 
@@ -60,16 +60,20 @@ Claude Profiles
   default    CLI + Desktop  alex@example.com             14 active (+3)    work2
   work2      CLI + Desktop  alex-2@example.com           14 active         default
   personal   CLI + Desktop  home@example.com             5 active          isolated
+  sandbox    CLI only       sandbox@example.com          -                 isolated
 
 What would you like to do?
-  1. Move session(s) to another profile/account
-  2. Copy (clone) session(s) to another profile/account
-  3. Sync Desktop Code sessions between two profiles
-  4. Create a new Claude profile (CLI + Desktop)
-  5. Remove a profile
-  6. Manage Remote Control bridge pointers (list / rewrite / reattach)
-  7. Browse / search sessions
-  8. Run health check (doctor)
+  1. Move session(s) across profiles or CLI <-> Desktop
+  2. Copy (clone) session(s) across profiles or CLI <-> Desktop
+  3. Import a Claude Code CLI session into Claude Desktop (CLI -> Desktop)
+  4. Resume a Desktop or CLI session in Claude Code CLI (Desktop/CLI -> CLI)
+  5. Change a session's working directory (relocate CWD)
+  6. Sync Desktop Code sessions between two profiles
+  7. Create a new Claude profile (CLI + Desktop)
+  8. Remove a profile
+  9. Manage / repair Remote Control server sessions (list / rewrite / repair / reattach)
+  10. Browse / search sessions (Desktop & CLI)
+  11. Run health check (doctor)
   q. Quit
 ```
 
@@ -138,34 +142,41 @@ Global flags work before or after subcommands: `-n` / `--dry-run` (preview witho
 | `claudiply remove-profile [name]` | Safely remove a secondary profile and its launchers. Always unlinks symlinks and Windows junctions *before* deleting profile-local directories so shared base data is never touched. Refuses to delete `default`. Supports `--keep-data`, `--cli-only`, `--desk-only`. Aliases: `rm-profile`, `delete-profile`. |
 | `claudiply profiles [--json]` | Show all discovered `CLI + Desktop`, `Desktop only`, and `CLI only` profiles, active accounts, session counts, and shared project families. Alias: `p`. |
 
-### Desktop Code Sessions
+### Sessions (Desktop ↔ Desktop, CLI ↔ Desktop, CLI ↔ CLI, & Relocate)
 
 | Command | What it does |
 | --- | --- |
-| `claudiply list [profile]` | List Desktop Code sessions (`-s/--search`, `--repo`, `-a/--all` including archived, `-l/--limit`, `--json`). Alias: `ls`. |
-| `claudiply show <session>` | Inspect session IDs, repo path, transcript size, side-session notes, worktree leases, and live running PIDs (`--from`, `--json`). Alias: `info`. |
-| `claudiply move [session] [to-profile]` | Move session(s) between profiles/accounts, same-family or cross-family (`--from`, `-n/--dry-run`, `-y/--yes`, `-f/--force`). Refuses to move a live running session unless `--force` is given. Alias: `mv`. |
-| `claudiply copy [session] [to-profile]` | Independently clone session(s) with fresh Desktop & CLI UUIDs, rewriting `sessionId` inside the cloned `.jsonl` transcript and subagent files so copies never collide. Alias: `cp`. |
+| `claudiply list [profile]` | List Desktop Code and/or CLI sessions (`--cli`, `--source desktop\|cli\|all`, `--unlinked`, `-s/--search`, `--repo`, `-a/--all`, `-l/--limit`, `--json`). Automatically lists CLI sessions when given a CLI-only profile. Alias: `ls`. |
+| `claudiply show <session>` | Inspect a Desktop or CLI session (`--from`, `--cli`, `--json`): IDs, repo/CWD, transcript size, subagents, side-session notes, worktree leases, Desktop links, live PIDs, and copy-paste CLI resume command. Alias: `info`. |
+| `claudiply move [session] [to-profile]` | Universally move session(s) across **Desktop ↔ Desktop**, **CLI → Desktop**, **Desktop → CLI**, or **CLI ↔ CLI** (`--from`, `--cli`, `--to-cli`, `-n/--dry-run`, `-y/--yes`, `-f/--force`). Transfers transcripts, subagents, `side-session-notes/`, and `git-worktrees.json` leases, strips account-bound fields and `.jsonl` `bridge-session` records across accounts, and refuses to move active PIDs without `--force`. Alias: `mv`. |
+| `claudiply copy [session] [to-profile]` | Clone session(s) independently across any Desktop or CLI profile (`--from`, `--cli`, `--to-cli`) with fresh Desktop & CLI UUIDs, rewriting `sessionId` inside the cloned `.jsonl` transcript and subagent files and stripping `bridge-session` records. Alias: `cp`. |
+| `claudiply import-cli [session] [to-profile]` | Promote Claude Code CLI session(s) (`.jsonl`) into a Claude Desktop Code sidebar—linking in place if sharing `projects/`, copying/moving across isolated profiles, or cloning with `--copy` (`--move`, `--title`, `--unlinked`, `--from`). Aliases: `promote`, `to-desktop`. |
+| `claudiply resume [session]` | Continue any Desktop Code or CLI session directly in Claude Code CLI (`--from`, `--as <profile>`, `--cli`, `--transfer copy\|move` for isolated profiles, `--exec`, `--tmux [SESSION]`). Aliases: `to-cli`, `open-cli`. |
+| `claudiply relocate [session] [new-dir]` | Change a Desktop or CLI session's working directory: moves `<uuid>.jsonl` (+ subagents) into `projects/<new-slug>/`, appends Claude Code's native `{"type": "relocated", ...}` record (plus optional `--rewrite-cwd`), updates `cwd`, `originCwd`, `folderPlace`, and `cwdMoves` across linked Desktop entries, and clears stale `gitAnchors` / worktree metadata (`--single-profile`, `--cli`). Aliases: `mv-cwd`, `rehome`. |
 | `claudiply sync [profile-a] [profile-b]` | Two-way sync Desktop Code session metadata (`local_*.json`) and `side-session-notes/` between two profiles sharing `projects/`, preserving per-account connector/bridge fields and deletion tombstones. Pass `-w/--watch` (`--interval`) for live syncing. Auto-converts legacy symlinked session dirs to real dirs. Alias: `share`. |
 | `claudiply unshare [profile]` | Convert a symlinked Desktop Code session folder back into an independent real directory (`--copy-sessions`). |
 
-#### What moves cleanly across accounts?
+#### What moves cleanly across interfaces & accounts?
 
-| Artifact | Cross-account behavior |
-| --- | --- |
-| Local CLI transcripts (`~/.claude*/projects/<repo>/<uuid>.jsonl`) & subagent logs | **Moves & clones cleanly** (`copy` mints fresh UUIDs and rewrites `sessionId`). |
-| Desktop Code sidebar entries (`local_*.json`) & `side-session-notes/` | **Moves, clones & syncs cleanly** (`claudiply` writes atomically and updates `git-worktrees.json` leases). |
-| Account-bound metadata (`bridgeSessionIds`, `remoteMcpServersConfig`, `connectorKeyHolders`, cross-org `startedFromEnvironmentId`) | **Stripped automatically** on transfer so the target account starts clean. |
-| Server-side Remote Control IDs (`session_*`, `env_*`) & cloud Chats | **Bound to the owning Anthropic account/org** — cannot transfer server-side; start or reattach a fresh Remote Control session under the target account instead. |
+| Direction / Artifact | Supported? | How `claudiply` handles it |
+| --- | --- | --- |
+| **Desktop Code ↔ Desktop Code** *(same or cross-account)* | **Yes** | `move`, `copy`, `sync --watch` — transfers metadata, `.jsonl` + subagents, `side-session-notes/`, and worktree leases; strips account-bound fields and `bridge-session` records. |
+| **Claude Code CLI → Desktop Code** *(same or cross-account)* | **Yes** | `import-cli` (or `move`/`copy --cli`) — links in place when sharing `projects/` or transfers/clones `.jsonl` + subagents and synthesizes a native `recordKind: "ccd"` `local_*.json`. |
+| **Desktop Code → Claude Code CLI** *(same or isolated profile)* | **Yes** | `resume` (`--as`, `--transfer`, `--exec`, `--tmux`) or `move`/`copy --to-cli`. |
+| **Claude Code CLI ↔ Claude Code CLI** *(isolated or same profile)* | **Yes** | `move`/`copy --cli --to-cli` (or `resume --as`) — moves or forks `.jsonl` + subagents cleanly. |
+| **Change session working directory (CWD)** | **Yes** | `relocate` — moves `.jsonl` to the new encoded project slug, appends native `relocated` record, and updates linked Desktop `cwd`/`originCwd`/`folderPlace`/`cwdMoves`. |
+| **Remote Control (`claude remote-control`) server sessions** | **Same account + local rescue** | `bridge list / rewrite / repair / reattach` — restores corrupt/missing pointers, clears stale PIDs, fixes `>4h` cutoff, or `--reset --rescue-to-desktop` when server IDs expire. |
+| **Desktop Chat tab (claude.ai cloud chats)** | **No** | Stored server-side on Anthropic's servers, not as local `.jsonl` transcripts. |
 
-### Remote Control Bridges
+### Remote Control Bridges (`claude remote-control`)
 
-Manage local `bridge-pointer.json` files from either the interactive wizard (`claudiply bridge` or `claudiply rc` in a terminal) or subcommands:
+Manage and repair local `bridge-pointer.json` server sessions from either the interactive menu (`claudiply bridge` / `claudiply rc`) or subcommands:
 
 | Command | What it does |
 | --- | --- |
 | `claudiply bridge list [profile]` | Discover `bridge-pointer.json` files across all CLI profiles (deduplicating shared `projects/`), reconstruct sibling `bridge-cse_*` worktree directories, and report live PIDs, stale (`>4h`) pointers for `--continue`, backups, and account mismatches (`-r/--repo`, `--live`, `--dead`, `--json`). |
-| `claudiply bridge rewrite [target]` | Safely rewrite `bridge-pointer.json` with a timestamped `.bak-*` backup and atomic write. Supports `-p/--profile`, `--session-id`, `--env-id`, `--dir`, `--update-account` (refreshes `machineId`/`accountUuid`/`organizationUuid` from the profile's `.claude.json`), and `--clear-pid`. Refuses to overwrite an active `remote-control` process without `--force`. |
+| `claudiply bridge repair [target]` | Diagnose and restore broken `claude remote-control` server sessions: recovers corrupt or deleted `bridge-pointer.json` from `.bak-*` backups, clears dead `pid`/`procStart`, backfills missing worktree `dir` paths, syncs account/machine IDs (`--update-account`), refreshes stale `>4h` mtimes so `--continue` works, or `--reset` archives expired server pointers while rescuing local `.jsonl` transcripts (`--rescue-to-desktop <profile>`). Supports `--all`, `--reattach`, `--exec`, `--tmux`, `--json`. Aliases: `restore`, `heal`, `fix`. |
+| `claudiply bridge rewrite [target]` | Safely rewrite `bridge-pointer.json` with a timestamped `.bak-*` backup and atomic write (`-p/--profile`, `--session-id`, `--env-id`, `--dir`, `--update-account`, `--clear-pid`). Refuses to overwrite a live process without `--force`. |
 | `claudiply bridge reattach [target]` | Reattach local Remote Control session(s) from the shell via `claude remote-control --session-id <id>` (or `--mode continue`). Prints exact commands by default, replaces the current shell with `--exec`, or batch-launches dead bridges into named `tmux` windows with `--tmux [SESSION]` (`--all-dead`, `--include-worktrees`). |
 
 Examples:
@@ -174,11 +185,11 @@ Examples:
 # Open the interactive Remote Control menu
 claudiply bridge
 
-# Inspect all pointers across profiles
-claudiply bridge list
+# Diagnose and auto-repair all broken/stale Remote Control pointers
+claudiply bridge repair --all --update-account
 
-# Update a pointer safely (creates bridge-pointer.json.bak-... first)
-claudiply bridge rewrite myrepo --session-id session_01ABC --env-id env_01XYZ --update-account
+# Archive an expired server pointer and rescue its local transcripts into Desktop
+claudiply bridge repair myrepo --reset --rescue-to-desktop work
 
 # Batch-reattach every dead Remote Control session into a tmux session
 claudiply bridge reattach --all-dead --tmux claude-rc

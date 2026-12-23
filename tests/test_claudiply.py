@@ -96,7 +96,7 @@ class ClaudiplyTestCase(unittest.TestCase):
     def test_version_and_no_personal_strings_in_help_or_source(self) -> None:
         for flag in ("--version", "-V"):
             res = self.run_cli(flag, desk_root=False)
-            self.assertEqual(res.stdout.strip(), "claudiply 0.1.0")
+            self.assertEqual(res.stdout.strip(), "claudiply 0.2.0")
 
         texts = [
             CLI_PATH.read_text(encoding="utf-8"),
@@ -104,9 +104,13 @@ class ClaudiplyTestCase(unittest.TestCase):
             Path(__file__).read_text(encoding="utf-8"),
             self.run_cli("--help", desk_root=False).stdout,
         ]
-        for sub in ("new-profile", "remove-profile", "profiles", "list", "show", "move", "copy", "sync", "unshare", "bridge", "doctor"):
+        for sub in (
+            "new-profile", "remove-profile", "profiles", "list", "show",
+            "move", "copy", "import-cli", "resume", "relocate",
+            "sync", "unshare", "bridge", "doctor",
+        ):
             texts.append(self.run_cli(sub, "--help", desk_root=False).stdout)
-        for bsub in ("list", "rewrite", "reattach"):
+        for bsub in ("list", "rewrite", "reattach", "repair"):
             texts.append(self.run_cli("bridge", bsub, "--help", desk_root=False).stdout)
 
         # Generic hygiene checks (always run, safe to publish)
@@ -598,6 +602,305 @@ class ClaudiplyTestCase(unittest.TestCase):
         self.assertEqual(updated["environmentId"], "env_01TUINEW")
         self.assertNotIn("pid", updated)
         self.assertEqual(len(list(bp.parent.glob("bridge-pointer.json.bak-*"))), 1)
+
+    def test_cli_desktop_bidirectional_transfers_import_and_resume(self) -> None:
+        base_cli = self._seed_base_cli("default")
+        self.run_cli("new-profile", "work", "default", "--bin-dir", str(self.bin_dir), "--yes")
+        self.run_cli("new-profile", "work2", "work", "--bin-dir", str(self.bin_dir), "--yes")
+        self.run_cli("new-profile", "sandbox", "--standalone", "--cli-only", "--bin-dir", str(self.bin_dir), "--yes")
+
+        acc_w = "11111111-1111-1111-1111-111111111111"
+        acc_w2 = "22222222-2222-2222-2222-222222222222"
+        acc_sb = "33333333-3333-3333-3333-333333333333"
+        org_w = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        org_sb = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+
+        work_desk = self._seed_desk_profile("work", acc_w, org_w, "work@example.com", base_cli)
+        self._seed_desk_profile("work2", acc_w2, org_w, "work2@example.com", base_cli)
+        # Seed sandbox CLI account
+        sb_cli = self.tmp / ".claude-sandbox"
+        (sb_cli / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"accountUuid": acc_sb, "organizationUuid": org_sb, "emailAddress": "sb@example.com"}}),
+            encoding="utf-8",
+        )
+
+        repo_dir = self.tmp / "demo_repo"
+        repo_dir.mkdir(parents=True)
+        slug = re.sub(r"[^A-Za-z0-9-]", "-", str(repo_dir))
+
+        # 1. Seed a bare CLI session in `work` (shared projects/) and one in isolated `sandbox`
+        cli_w_id = "aaaaaaaa-0000-0000-0000-000000000001"
+        cli_sb_id = "bbbbbbbb-0000-0000-0000-000000000002"
+        w_jsonl = base_cli / "projects" / slug / f"{cli_w_id}.jsonl"
+        w_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        w_jsonl.write_text(
+            "\n".join([
+                json.dumps({"type": "custom-title", "sessionId": cli_w_id, "customTitle": "CLI Auth Audit"}),
+                json.dumps({"type": "user", "sessionId": cli_w_id, "cwd": str(repo_dir), "gitBranch": "main", "timestamp": "2026-12-20T10:00:00Z", "message": {"role": "user", "content": "audit auth"}}),
+                json.dumps({"type": "assistant", "sessionId": cli_w_id, "uuid": "a1111111-1111-1111-1111-111111111111", "effort": "high", "timestamp": "2026-12-20T10:01:00Z", "message": {"model": "claude-opus-4-6"}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        sb_jsonl = sb_cli / "projects" / slug / f"{cli_sb_id}.jsonl"
+        sb_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        sb_jsonl.write_text(
+            "\n".join([
+                json.dumps({"type": "user", "sessionId": cli_sb_id, "cwd": str(repo_dir), "timestamp": "2026-12-20T11:00:00Z", "message": {"role": "user", "content": "Fix isolated cache bug"}}),
+                json.dumps({"type": "bridge-session", "sessionId": cli_sb_id, "bridgeSessionId": "cse_01OLD", "ownerAccountUuid": acc_sb, "ownerOrganizationUuid": org_sb}),
+                json.dumps({"type": "assistant", "sessionId": cli_sb_id, "uuid": "b2222222-2222-2222-2222-222222222222", "timestamp": "2026-12-20T11:02:00Z", "message": {"model": "claude-sonnet-4-6"}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        sb_sub = sb_cli / "projects" / slug / cli_sb_id / "subagents" / "agent-1.jsonl"
+        sb_sub.parent.mkdir(parents=True, exist_ok=True)
+        sb_sub.write_text(json.dumps({"type": "user", "sessionId": cli_sb_id}) + "\n", encoding="utf-8")
+
+        # 2. list --cli --unlinked & auto-list CLI-only profile `sandbox` & show CLI session
+        unlinked = json.loads(self.run_cli("list", "--cli", "--unlinked", "--json").stdout)
+        self.assertEqual({x["cliSessionId"] for x in unlinked}, {cli_w_id, cli_sb_id})
+        sb_list = json.loads(self.run_cli("list", "sandbox", "--json").stdout)
+        self.assertEqual(len(sb_list), 1)
+        self.assertEqual(sb_list[0]["cliSessionId"], cli_sb_id)
+        shown = json.loads(self.run_cli("show", cli_sb_id[:8], "--json").stdout)
+        self.assertEqual(shown["kind"], "cli")
+        self.assertEqual(shown["title"], "Fix isolated cache bug")
+
+        # 3. import-cli same family (links in place)
+        self.run_cli("import-cli", cli_w_id[:8], "work", "--yes")
+        work_jsons = list(work_desk.sdir.glob("local_*.json"))
+        self.assertEqual(len(work_jsons), 1)
+        meta1 = json.loads(work_jsons[0].read_text(encoding="utf-8"))
+        self.assertEqual(meta1["recordKind"], "ccd")
+        self.assertEqual(meta1["cliSessionId"], cli_w_id)
+        self.assertEqual(meta1["title"], "CLI Auth Audit")
+        self.assertEqual(meta1["cwd"], str(repo_dir))
+        self.assertEqual(meta1["folderPlace"]["cwd"], str(repo_dir))
+        self.assertEqual(meta1["completedTurns"], 1)
+
+        # 4. import-cli cross-family with --copy (clones with fresh UUID & strips bridge-session!)
+        self.run_cli("import-cli", cli_sb_id[:8], "work", "--copy", "--title", "Imported Cache Bug", "--yes")
+        work_jsons = list(work_desk.sdir.glob("local_*.json"))
+        self.assertEqual(len(work_jsons), 2)
+        imported_meta = next(
+            json.loads(p.read_text(encoding="utf-8"))
+            for p in work_jsons
+            if json.loads(p.read_text(encoding="utf-8"))["title"] == "Imported Cache Bug"
+        )
+        new_cli_id = imported_meta["cliSessionId"]
+        self.assertNotEqual(new_cli_id, cli_sb_id)
+        cloned_jsonl = base_cli / "projects" / slug / f"{new_cli_id}.jsonl"
+        self.assertTrue(cloned_jsonl.is_file())
+        cloned_lines = [json.loads(l) for l in cloned_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertFalse(any(r.get("type") == "bridge-session" for r in cloned_lines))
+        self.assertTrue(all(r.get("sessionId") == new_cli_id for r in cloned_lines))
+        cloned_sub = base_cli / "projects" / slug / new_cli_id / "subagents" / "agent-1.jsonl"
+        self.assertEqual(json.loads(cloned_sub.read_text(encoding="utf-8").strip())["sessionId"], new_cli_id)
+
+        # 5. Desktop -> CLI-only `sandbox` (copy leaves Desktop intact; move removes Desktop wrapper + moves transcript)
+        self.run_cli("copy", meta1["sessionId"], "sandbox", "--yes")
+        sb_after_copy = list((sb_cli / "projects" / slug).glob("*.jsonl"))
+        self.assertEqual(len(sb_after_copy), 2)
+        self.assertTrue(work_jsons[0].exists())
+
+        self.run_cli("move", imported_meta["sessionId"], "sandbox", "--yes")
+        self.assertFalse((work_desk.sdir / f"{imported_meta['sessionId']}.json").exists())
+        self.assertTrue((sb_cli / "projects" / slug / f"{new_cli_id}.jsonl").is_file())
+        self.assertFalse(cloned_jsonl.exists())
+
+        # 6. CLI -> CLI move (isolated sandbox -> work --to-cli)
+        self.run_cli("move", "--cli", cli_sb_id[:8], "work", "--from", "sandbox", "--to-cli", "--yes")
+        moved_cli_jsonl = base_cli / "projects" / slug / f"{cli_sb_id}.jsonl"
+        self.assertTrue(moved_cli_jsonl.is_file())
+        self.assertFalse(sb_jsonl.exists())
+        # Cross-account move stripped bridge-session record!
+        moved_lines = [json.loads(l) for l in moved_cli_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertFalse(any(r.get("type") == "bridge-session" for r in moved_lines))
+
+        # 7. resume (Desktop -> CLI under shared work2, AND Desktop -> isolated sandbox with --transfer copy)
+        res_shared = self.run_cli("resume", meta1["sessionId"], "--as", "work2", "--dry-run")
+        self.assertIn(f"--resume {cli_w_id}", res_shared.stdout)
+        self.assertIn("claude-work2", res_shared.stdout)
+
+        res_iso = self.run_cli("resume", meta1["sessionId"], "--as", "sandbox", "--transfer", "copy", "--yes")
+        self.assertIn("claude-sandbox --resume", res_iso.stdout)
+
+    def test_relocate_changes_working_directory_cli_and_desktop(self) -> None:
+        base_cli = self._seed_base_cli("default")
+        self.run_cli("new-profile", "work", "default", "--bin-dir", str(self.bin_dir), "--yes")
+        self.run_cli("new-profile", "work2", "work", "--bin-dir", str(self.bin_dir), "--yes")
+
+        acc_w = "11111111-1111-1111-1111-111111111111"
+        acc_w2 = "22222222-2222-2222-2222-222222222222"
+        org_w = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        work_desk = self._seed_desk_profile("work", acc_w, org_w, "work@example.com", base_cli)
+        work2_desk = self._seed_desk_profile("work2", acc_w2, org_w, "work2@example.com", base_cli)
+
+        old_dir = self.tmp / "old_repo"
+        new_dir = self.tmp / "new_repo"
+        old_dir.mkdir(parents=True)
+        new_dir.mkdir(parents=True)
+        old_slug = re.sub(r"[^A-Za-z0-9-]", "-", str(old_dir))
+        new_slug = re.sub(r"[^A-Za-z0-9-]", "-", str(new_dir))
+
+        cli_sid = "cccccccc-0000-0000-0000-000000000003"
+        desk_sid = "local_dddddddd-0000-0000-0000-000000000004"
+
+        old_jsonl = base_cli / "projects" / old_slug / f"{cli_sid}.jsonl"
+        old_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        old_jsonl.write_text(
+            json.dumps({"type": "user", "sessionId": cli_sid, "cwd": str(old_dir), "message": {"role": "user", "content": "move me"}}) + "\n",
+            encoding="utf-8",
+        )
+        old_sub = base_cli / "projects" / old_slug / cli_sid / "subagents" / "sub.jsonl"
+        old_sub.parent.mkdir(parents=True, exist_ok=True)
+        old_sub.write_text(json.dumps({"type": "user", "sessionId": cli_sid}) + "\n", encoding="utf-8")
+
+        desk_payload = {
+            "recordKind": "ccd",
+            "sessionId": desk_sid,
+            "cliSessionId": cli_sid,
+            "title": "Relocate Me",
+            "cwd": str(old_dir),
+            "originCwd": str(old_dir),
+            "worktreePath": str(old_dir / ".claude" / "worktrees" / "wt1"),
+            "gitAnchors": [{"gitRoot": str(old_dir), "commonDir": str(old_dir / ".git"), "trustedAt": 1}],
+            "createdAt": 1700000000000,
+            "lastActivityAt": 1700000005000,
+            "isArchived": False,
+        }
+        (work_desk.sdir / f"{desk_sid}.json").write_text(json.dumps(desk_payload), encoding="utf-8")
+        (work2_desk.sdir / f"{desk_sid}.json").write_text(json.dumps(desk_payload), encoding="utf-8")
+
+        # Dry-run modifies nothing
+        dry = self.run_cli("relocate", desk_sid, str(new_dir), "--dry-run")
+        self.assertIn("[dry-run]", dry.stdout)
+        self.assertTrue(old_jsonl.is_file())
+
+        # Execute relocate
+        self.run_cli("relocate", desk_sid, str(new_dir), "--yes")
+        new_jsonl = base_cli / "projects" / new_slug / f"{cli_sid}.jsonl"
+        self.assertTrue(new_jsonl.is_file())
+        self.assertFalse(old_jsonl.exists())
+        self.assertTrue((base_cli / "projects" / new_slug / cli_sid / "subagents" / "sub.jsonl").is_file())
+
+        # Native `relocated` record appended
+        recs = [json.loads(l) for l in new_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual(recs[-1], {"type": "relocated", "sessionId": cli_sid, "relocatedCwd": str(new_dir)})
+
+        # Both synced Desktop profiles updated and stale gitAnchors/worktreePath cleared
+        for sdir in (work_desk.sdir, work2_desk.sdir):
+            updated = json.loads((sdir / f"{desk_sid}.json").read_text(encoding="utf-8"))
+            self.assertEqual(updated["cwd"], str(new_dir))
+            self.assertEqual(updated["originCwd"], str(new_dir))
+            self.assertEqual(updated["folderPlace"]["cwd"], str(new_dir))
+            self.assertEqual(updated["cwdMoves"][-1]["directory"], str(new_dir))
+            self.assertNotIn("gitAnchors", updated)
+            self.assertNotIn("worktreePath", updated)
+
+    def test_bridge_repair_corrupt_missing_stale_and_reset_rescue(self) -> None:
+        base_cli = self._seed_base_cli("default")
+        self.run_cli("new-profile", "work", "default", "--bin-dir", str(self.bin_dir), "--yes")
+        acc_w = "11111111-1111-1111-1111-111111111111"
+        org_w = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        work_desk = self._seed_desk_profile("work", acc_w, org_w, "work@example.com", base_cli)
+        (self.tmp / ".claude-work" / ".claude.json").write_text(
+            json.dumps({
+                "remoteControlMachineId": "55555555-5555-5555-5555-555555555555",
+                "oauthAccount": {"accountUuid": acc_w, "organizationUuid": org_w, "emailAddress": "work@example.com"},
+            }),
+            encoding="utf-8",
+        )
+
+        # Case A: corrupt bridge-pointer.json with valid .bak
+        repo_a = self.tmp / "repo_corrupt"
+        repo_a.mkdir()
+        slug_a = re.sub(r"[^A-Za-z0-9-]", "-", str(repo_a))
+        dir_a = base_cli / "projects" / slug_a
+        dir_a.mkdir(parents=True)
+        (dir_a / "bridge-pointer.json").write_text("{corrupt truncated json", encoding="utf-8")
+        (dir_a / "bridge-pointer.json.bak-20261220-100000").write_text(
+            json.dumps({
+                "sessionId": "session_01RECOVERA",
+                "environmentId": "env_01RECOVERA",
+                "dir": str(repo_a),
+                "pid": 999991,
+                "procStart": "Mon Dec 20 01:00:00 2026",
+            }),
+            encoding="utf-8",
+        )
+
+        # Case B: missing bridge-pointer.json with valid .bak
+        repo_b = self.tmp / "repo_missing"
+        repo_b.mkdir()
+        slug_b = re.sub(r"[^A-Za-z0-9-]", "-", str(repo_b))
+        dir_b = base_cli / "projects" / slug_b
+        dir_b.mkdir(parents=True)
+        (dir_b / "bridge-pointer.json.bak-20261220-110000").write_text(
+            json.dumps({
+                "sessionId": "session_01RECOVERB",
+                "environmentId": "env_01RECOVERB",
+                "dir": str(repo_b),
+                "pid": 999992,
+            }),
+            encoding="utf-8",
+        )
+
+        # Case C: stale worktree pointer missing `dir`, >5h old mtime, + local transcript to rescue
+        wt_c = repo_a / ".claude" / "worktrees" / "bridge-cse_01RESCUE"
+        wt_c.mkdir(parents=True)
+        slug_c = f"{slug_a}--claude-worktrees-bridge-cse-01RESCUE"
+        dir_c = base_cli / "projects" / slug_c
+        dir_c.mkdir(parents=True)
+        bp_c = dir_c / "bridge-pointer.json"
+        bp_c.write_text(
+            json.dumps({
+                "sessionId": "session_01EXPIRED",
+                "environmentId": "env_01EXPIRED",
+                "source": "standalone",
+                "pid": 999993,
+                "procStart": "Sun Dec 19 01:00:00 2026",
+            }),
+            encoding="utf-8",
+        )
+        old_ts = time.time() - 6 * 3600
+        os.utime(bp_c, (old_ts, old_ts))
+        rescue_cli_id = "eeeeeeee-0000-0000-0000-000000000005"
+        (dir_c / f"{rescue_cli_id}.jsonl").write_text(
+            json.dumps({"type": "user", "sessionId": rescue_cli_id, "cwd": str(wt_c), "message": {"role": "user", "content": "Rescue this worktree task"}}) + "\n",
+            encoding="utf-8",
+        )
+
+        # 1. JSON diagnostics detects all 3 broken items
+        diag = json.loads(self.run_cli("bridge", "repair", "--json").stdout)
+        by_slug = {d["slug"]: d for d in diag}
+        self.assertIn("corrupt_json", by_slug[slug_a]["issues"])
+        self.assertIn("missing_with_backup", by_slug[slug_b]["issues"])
+        self.assertIn("stale_pid", by_slug[slug_c]["issues"])
+        self.assertIn("stale_continue", by_slug[slug_c]["issues"])
+
+        # 2. Repair all restores A & B, backfills C's dir, clears stale PIDs, syncs account, refreshes mtime
+        self.run_cli("bridge", "repair", "--all", "--profile", "work", "--update-account", "--yes")
+        repaired_a = json.loads((dir_a / "bridge-pointer.json").read_text(encoding="utf-8"))
+        self.assertEqual(repaired_a["sessionId"], "session_01RECOVERA")
+        self.assertNotIn("pid", repaired_a)
+        self.assertEqual(repaired_a["accountUuid"], acc_w)
+
+        repaired_b = json.loads((dir_b / "bridge-pointer.json").read_text(encoding="utf-8"))
+        self.assertEqual(repaired_b["sessionId"], "session_01RECOVERB")
+        self.assertNotIn("pid", repaired_b)
+
+        repaired_c = json.loads(bp_c.read_text(encoding="utf-8"))
+        self.assertEqual(repaired_c["dir"], str(wt_c))
+        self.assertNotIn("pid", repaired_c)
+        self.assertLess(time.time() - bp_c.stat().st_mtime, 60)
+
+        # 3. Reset expired pointer C & rescue its local transcript directly into `work` Desktop!
+        self.run_cli("bridge", "repair", "session_01EXPIRED", "--reset", "--rescue-to-desktop", "work", "--yes")
+        self.assertFalse(bp_c.exists())
+        self.assertTrue(any(dir_c.glob("bridge-pointer.json.bak-*")))
+        desk_rescued = [json.loads(p.read_text(encoding="utf-8")) for p in work_desk.sdir.glob("local_*.json")]
+        self.assertTrue(any(d.get("cliSessionId") == rescue_cli_id and d.get("title") == "Rescue this worktree task" for d in desk_rescued))
 
 
 class Tuple_Desk:
