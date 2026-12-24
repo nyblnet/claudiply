@@ -98,7 +98,7 @@ class ClaudiplyTestCase(unittest.TestCase):
     def test_version_and_no_personal_strings_in_help_or_source(self) -> None:
         for flag in ("--version", "-V"):
             res = self.run_cli(flag, desk_root=False)
-            self.assertEqual(res.stdout.strip(), "claudiply 0.3.0")
+            self.assertEqual(res.stdout.strip(), "claudiply 0.3.1")
 
         pkg_dir = REPO_ROOT / "src" / "claudiply"
         texts = [
@@ -1235,6 +1235,36 @@ class ClaudiplyTestCase(unittest.TestCase):
             })
             self.assertEqual(c_det, 200)
             self.assertNotIn("spawnedFrom", json.loads((work.sdir / f"{c_sid}.json").read_text(encoding="utf-8")))
+
+            # 8. Profile lifecycle via Web API: new-profile (mapped) + remove-profile (keeps shared base, refuses default)
+            (base_cli / "projects" / "precious.txt").write_text("safe", encoding="utf-8")
+            c_np, d_np = _req("POST", "/api/execute", {
+                "action": "new-profile",
+                "name": "webprof",
+                "baseProfile": "default",
+                "standalone": False,
+                "cliOnly": False,
+                "binDir": str(self.bin_dir),
+            })
+            self.assertEqual(c_np, 200, f"new-profile failed: {d_np}")
+            self.assertTrue((self.tmp / ".claude-webprof" / "projects").is_symlink())
+            self.assertTrue((self.bin_dir / "claude-webprof").is_file())
+            self.assertTrue((self.bin_dir / "claude-desk-webprof").is_file())
+
+            # Refuses removing default profile
+            c_rmdef, d_rmdef = _req("POST", "/api/execute", {"action": "remove-profile", "name": "default"})
+            self.assertEqual(c_rmdef, 400)
+            self.assertFalse(d_rmdef["ok"])
+
+            # Safely removes secondary profile without touching base projects/
+            c_rm, d_rm = _req("POST", "/api/execute", {
+                "action": "remove-profile",
+                "name": "webprof",
+                "binDir": str(self.bin_dir),
+            })
+            self.assertEqual(c_rm, 200, f"remove-profile failed: {d_rm}")
+            self.assertFalse((self.tmp / ".claude-webprof").exists())
+            self.assertEqual((base_cli / "projects" / "precious.txt").read_text(encoding="utf-8"), "safe")
         finally:
             srv.shutdown()
             srv.server_close()

@@ -57,6 +57,7 @@ Starts a localhost-only (`127.0.0.1`) stdlib HTTP server protected by a random p
   - **Drag & drop** a session (or entire subtree with **Include children** enabled) across lanes to Move, Copy (hold `Alt` or toggle **Drag: Copy**), Import CLI → Desktop, or send Desktop → CLI.
   - **Drop onto any Repo pill** (top strip or repo header) to **Relocate CWD**.
   - **Drop onto another session card** in the same profile to **Reparent** it as a child.
+  - **Profile management built in:** click **`+ New Profile`** to create mapped or standalone CLI/Desktop profiles, **Unshare** legacy symlinked session folders, or click **`✕`** on any secondary lane to safely remove it (keeping shared base data intact).
 - **Interactive Graph View:** pan/zoom SVG canvas visualizing `spawnedFrom` (solid), `forkedFromSessionId` / `startChain` (dashed), and optional `peerReceipts` (dotted) links. Click any node to highlight its lineage and select its full subtree.
 - **Remote Control View:** inspect live, dead, stale, or broken `bridge-pointer.json` server sessions with one-click **Repair / Restore** and **Reset & Rescue to Desktop**.
 - **Dry-run Plan Modal:** every drop or action previews exact changes and warnings before touching disk.
@@ -71,7 +72,7 @@ A zero-dependency `curses` split-pane interface right in your terminal:
 - **Top tabs** switch across Desktop profiles, **CLI**, and **Remote Control (`RC`)**.
 - **Left pane** renders repo groups + collapsible parent–child trees (`←`/`→` fold, `/` filter keeping ancestors/descendants, `Space` multi-select, `S` select full subtree or repo).
 - **Right pane** shows live metadata, parent/children/peer linkages, transcript/worktree details, and the CLI resume command.
-- **Single-key actions** with dry-run plan confirmation modals: `m` Move · `c` Copy · `l` Relocate CWD · `i` Import CLI → Desktop · `g` Resume CLI · `p` Reparent/Detach · `f` Repair/Reset RC · `y` Sync · `d` Doctor · `w` Open Web Workbench · `?` Help.
+- **Single-key actions** with dry-run plan confirmation modals: `m` Move · `c` Copy · `l` Relocate CWD · `i` Import CLI → Desktop · `g` Resume CLI · `p` Reparent/Detach · `N` New Profile · `X` Remove Profile · `f` Repair/Reset RC · `y` Sync · `d` Doctor · `w` Open Web Workbench · `?` Help.
 
 ### 3. Guided Wizard & Scriptable CLI (`claudiply`)
 

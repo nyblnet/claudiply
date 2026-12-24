@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import secrets
 import threading
 import urllib.parse
@@ -24,6 +25,13 @@ if __package__:
     from . import cli as core
 else:
     import cli as core  # type: ignore
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
 def build_ui_state(
@@ -157,6 +165,10 @@ def build_ui_state(
             "name": h.name,
             "label": h.label(),
             "hasDesktop": h.has_desktop,
+            "hasDesktopDir": h.desk is not None,
+            "isSignedIn": h.has_desktop,
+            "hasSymlinkedSessions": bool(h.desk and h.desk.sessions_dir and core.is_dir_link(h.desk.sessions_dir)),
+            "canRemove": h.name != "default",
             "hasCli": h.cli_dir.is_dir(),
             "isCliOnly": h.is_cli_only,
             "email": h.email or None,
@@ -575,12 +587,121 @@ def handle_action(
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
                 core.cmd_bridge_repair(ns, desk_profiles=desk_profiles)
-            out_lines = [ln.strip() for ln in buf.getvalue().splitlines() if ln.strip()]
+            out_lines = [_strip_ansi(ln).strip() for ln in buf.getvalue().splitlines() if ln.strip()]
             summary = f"{'RESET' if reset else 'REPAIR'} Remote Control pointer ({target or 'all broken'})"
             return {
                 "ok": True,
                 "summary": summary,
                 "message": f"Completed: {summary}",
+                "details": out_lines[:30],
+                "warnings": [],
+                "count": 1,
+            }
+
+        # 6. Create new profile (CLI + Desktop or CLI-only, mapped or standalone)
+        if action == "new-profile":
+            name = str(body.get("name") or "").strip()
+            standalone = bool(body.get("standalone", False))
+            base_profile = None if standalone else (str(body.get("baseProfile") or "").strip() or None)
+            cli_only = bool(body.get("cliOnly", False))
+            no_desk_cfg = bool(body.get("noDeskConfig", False))
+            no_bin = bool(body.get("noBin", False))
+            bin_dir_raw = body.get("binDir")
+            if not name:
+                return {"ok": False, "error": "Enter a name for the new profile (e.g. work2, personal)."}
+            if not standalone and not base_profile:
+                return {"ok": False, "error": "Choose a base profile to map onto, or enable Standalone."}
+            ns = argparse.Namespace(
+                name=name,
+                base_profile=base_profile,
+                standalone=standalone,
+                desk=(not cli_only),
+                cli_only=cli_only,
+                desk_base=body.get("deskBase") or None,
+                no_desk_config=no_desk_cfg,
+                bin_dir=Path(bin_dir_raw) if bin_dir_raw else None,
+                no_bin=no_bin,
+                os_override=None,
+                desk_root=desk_root,
+                dry_run=not execute,
+                yes=True,
+                force=force,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                core.cmd_new_profile(ns, desk_profiles)
+            out_lines = [_strip_ansi(ln).rstrip() for ln in buf.getvalue().splitlines() if ln.strip()]
+            mode_lbl = "standalone" if standalone else f"mapped onto '{base_profile}'"
+            kind_lbl = "CLI only" if cli_only else "CLI + Desktop"
+            summary = f"CREATE profile '{name}' ({kind_lbl}, {mode_lbl})"
+            return {
+                "ok": True,
+                "summary": summary,
+                "message": f"Created profile '{name}'.",
+                "details": out_lines[:40],
+                "warnings": [],
+                "count": 1,
+            }
+
+        # 7. Remove secondary profile (safely unlinks symlinks/junctions first)
+        if action == "remove-profile":
+            name = str(body.get("name") or "").strip()
+            cli_only = bool(body.get("cliOnly", False))
+            desk_only = bool(body.get("deskOnly", False))
+            keep_data = bool(body.get("keepData", False))
+            bin_dir_raw = body.get("binDir")
+            if not name:
+                return {"ok": False, "error": "Specify a profile name to remove."}
+            if core.normalize_profile_name(name) == "default":
+                return {"ok": False, "error": "Refusing to remove the 'default' profile."}
+            ns = argparse.Namespace(
+                name=name,
+                cli_only=cli_only,
+                desk_only=desk_only,
+                keep_data=keep_data,
+                bin_dir=Path(bin_dir_raw) if bin_dir_raw else None,
+                os_override=None,
+                desk_root=desk_root,
+                dry_run=not execute,
+                yes=True,
+                force=force,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                core.cmd_remove_profile(ns, desk_profiles)
+            out_lines = [_strip_ansi(ln).rstrip() for ln in buf.getvalue().splitlines() if ln.strip()]
+            warnings = [ln.strip() for ln in out_lines if "WARNING" in ln or "appears open" in ln]
+            summary = f"REMOVE profile '{name}'" + (" (launchers only)" if keep_data else (" (CLI only)" if cli_only else (" (Desktop only)" if desk_only else " (CLI + Desktop)")))
+            return {
+                "ok": True,
+                "summary": summary,
+                "message": f"Removed profile '{name}'.",
+                "details": out_lines[:40],
+                "warnings": warnings,
+                "count": 1,
+            }
+
+        # 8. Unshare legacy symlinked Desktop session directory
+        if action == "unshare":
+            prof_name = str(body.get("profile") or "").strip()
+            if not prof_name:
+                return {"ok": False, "error": "Specify a Desktop profile to unshare."}
+            ns = argparse.Namespace(
+                profile=prof_name,
+                copy_sessions=bool(body.get("copySessions", True)),
+                dry_run=not execute,
+                yes=True,
+                force=force,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                core.cmd_unshare(ns, desk_profiles)
+            out_lines = [_strip_ansi(ln).rstrip() for ln in buf.getvalue().splitlines() if ln.strip()]
+            summary = f"UNSHARE Desktop session folder for '{prof_name}'"
+            return {
+                "ok": True,
+                "summary": summary,
+                "message": f"Converted '{prof_name}' sessions folder to a real directory.",
                 "details": out_lines[:30],
                 "warnings": [],
                 "count": 1,

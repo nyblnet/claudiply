@@ -7,6 +7,7 @@ Uses Python's standard library `curses` on macOS/Linux (or Windows with
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 import time
@@ -826,7 +827,7 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
         _safe_addnstr(stdscr, h - 2, 0, f" {state.status_msg}", w, curses.color_pair(pairs["cyan"]))
         keys_line = (
             " ↑↓ Nav · ←→ Fold · Tab View · / Filter · Space Sel · S Subtree · "
-            "m Move · c Copy · l Relocate · i Import · g Resume · p Reparent · f FixRC · y Sync · w WebUI · ? Help · q Quit"
+            "m Move · c Copy · l Relocate · i Import · g Resume · p Reparent · N NewProf · X RmProf · y Sync · f FixRC · w WebUI · ? Help · q Quit"
         )
         _safe_addnstr(stdscr, h - 1, 0, keys_line, w, curses.A_DIM)
         stdscr.refresh()
@@ -919,6 +920,8 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
                     "  i                Import CLI session(s) into a Claude Desktop profile",
                     "  g                Resume Desktop or CLI session in Claude Code CLI",
                     "  p                Reparent a Desktop session under a new parent or detach to root",
+                    "  N                Create a new Claude profile (CLI + Desktop or CLI-only, mapped or standalone)",
+                    "  X                Safely remove a secondary Claude profile (keeps shared base data)",
                     "  f                Repair / restore or reset a broken Remote Control pointer",
                     "  y                Two-way sync two Desktop profiles",
                     "  d                Show `claudiply doctor` health report",
@@ -1290,6 +1293,138 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
                     state.status_msg = f"Completed Remote Control {act_rc} for {r.label}."
                 except SystemExit as exc:
                     _modal_info(stdscr, "Repair Notice", str(exc).splitlines(), pairs)
+
+        # --- Create New Profile ('N') ---
+        elif ch == ord("N"):
+            import argparse
+            import contextlib
+            import io
+
+            new_name = _modal_input(stdscr, "Create New Claude Profile", "New profile name (e.g. work2, personal):", pairs)
+            if not new_name:
+                continue
+            base_opts: List[Tuple[str, Optional[str]]] = [
+                (f"Map onto '{h.name}' ({h.email or h.cli_dir})", h.name)
+                for h in state.all_profiles
+            ]
+            base_opts.append(("Standalone (completely isolated — no shared links)", "__standalone__"))
+            picked_base = _modal_pick(stdscr, f"Config & projects mapping for '{new_name}':", base_opts, pairs)
+            if not picked_base:
+                continue
+            standalone = picked_base == "__standalone__"
+            kind_pick = _modal_pick(
+                stdscr,
+                f"Profile type for '{new_name}':",
+                [
+                    ("CLI + Claude Desktop (recommended)", False),
+                    ("Claude Code CLI only (skip Desktop)", True),
+                ],
+                pairs,
+            )
+            if kind_pick is None:
+                continue
+            ns = argparse.Namespace(
+                name=new_name,
+                base_profile=None if standalone else picked_base,
+                standalone=standalone,
+                desk=(not kind_pick),
+                cli_only=bool(kind_pick),
+                desk_base=None,
+                no_desk_config=False,
+                bin_dir=None,
+                no_bin=False,
+                os_override=None,
+                desk_root=state.desk_root,
+                dry_run=True,
+                yes=True,
+                force=False,
+            )
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    core.cmd_new_profile(ns, state.desk_profiles)
+            except SystemExit as exc:
+                _modal_info(stdscr, "Create Profile Blocked", str(exc).splitlines(), pairs)
+                continue
+            preview = [re.sub(r"\x1b\[[0-9;]*m", "", ln) for ln in buf.getvalue().splitlines() if ln.strip()]
+            if state.dry_run:
+                _modal_info(stdscr, "Dry-Run Preview", preview, pairs)
+                continue
+            if _modal_confirm(stdscr, f"Confirm Create Profile '{new_name}'", preview, pairs):
+                ns.dry_run = False
+                buf2 = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(buf2), contextlib.redirect_stderr(buf2):
+                        core.cmd_new_profile(ns, state.desk_profiles)
+                    state.reload()
+                    state.status_msg = f"Created profile '{new_name}'."
+                except SystemExit as exc:
+                    _modal_info(stdscr, "Create Profile Error", str(exc).splitlines(), pairs)
+
+        # --- Remove Secondary Profile ('X') ---
+        elif ch == ord("X"):
+            import argparse
+            import contextlib
+            import io
+
+            removable = [h for h in state.all_profiles if h.name != "default"]
+            if not removable:
+                state.status_msg = "No removable secondary profiles found ('default' cannot be removed)."
+                continue
+            rm_prof = _modal_pick(
+                stdscr,
+                "Remove which secondary profile?",
+                [(h.label(), h.name) for h in removable],
+                pairs,
+            )
+            if not rm_prof:
+                continue
+            scope = _modal_pick(
+                stdscr,
+                f"Remove scope for '{rm_prof}' (shared base data is never touched):",
+                [
+                    ("CLI + Desktop directories and launchers", "all"),
+                    ("CLI directory and CLI launcher only", "cli-only"),
+                    ("Desktop directory and Desktop launcher only", "desk-only"),
+                    ("Launcher scripts only (keep directories)", "keep-data"),
+                ],
+                pairs,
+            )
+            if not scope:
+                continue
+            ns = argparse.Namespace(
+                name=rm_prof,
+                cli_only=(scope == "cli-only"),
+                desk_only=(scope == "desk-only"),
+                keep_data=(scope == "keep-data"),
+                bin_dir=None,
+                os_override=None,
+                desk_root=state.desk_root,
+                dry_run=True,
+                yes=True,
+                force=False,
+            )
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    core.cmd_remove_profile(ns, state.desk_profiles)
+            except SystemExit as exc:
+                _modal_info(stdscr, "Remove Profile Blocked", str(exc).splitlines(), pairs)
+                continue
+            preview = [re.sub(r"\x1b\[[0-9;]*m", "", ln) for ln in buf.getvalue().splitlines() if ln.strip()]
+            if state.dry_run:
+                _modal_info(stdscr, "Dry-Run Preview", preview, pairs)
+                continue
+            if _modal_confirm(stdscr, f"Confirm Remove Profile '{rm_prof}'", preview, pairs):
+                ns.dry_run = False
+                buf2 = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(buf2), contextlib.redirect_stderr(buf2):
+                        core.cmd_remove_profile(ns, state.desk_profiles)
+                    state.reload()
+                    state.status_msg = f"Removed profile '{rm_prof}'."
+                except SystemExit as exc:
+                    _modal_info(stdscr, "Remove Profile Error", str(exc).splitlines(), pairs)
 
 
 def run_tui(
