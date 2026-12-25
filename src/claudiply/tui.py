@@ -56,7 +56,7 @@ class TuiState:
         self.only_unlinked_cli: bool = False
         self.selected_keys: set = set()
         self.collapsed_keys: set = set()
-        self.status_msg: str = "Ready. Press '?' for keybinds, 'w' for Web Workbench."
+        self.status_msg: str = "Profiles view · Press 'n' New Profile, 'e' Link/Unlink, 'Tab' for Sessions, '?' Help."
 
         self.desk_profiles: List[core.DeskProfile] = []
         self.all_profiles: List[core.ProfileHandle] = []
@@ -96,7 +96,7 @@ class TuiState:
         else:
             self.doctor_summary = "doctor:OK"
 
-        self.tabs = []
+        self.tabs = [("profiles", f"Profiles ({len(self.all_profiles)})", None)]
         for p in self.desk_profiles:
             if p.account_uuid:
                 cnt = len(self.sessions_by_prof.get(p.name, []))
@@ -106,7 +106,6 @@ class TuiState:
             1 for b in self.broken_bridges if "corrupt_json" in b.issues or "missing_with_backup" in b.issues
         )
         self.tabs.append(("bridge", f"RC ({rc_total})", None))
-        self.tabs.append(("profiles", f"Profiles ({len(self.all_profiles)})", None))
 
         if self.tab_idx >= len(self.tabs):
             self.tab_idx = 0
@@ -564,7 +563,7 @@ class TuiState:
                 lines.append(("Press 'y' to two-way sync Desktop sessions across this family.", "dim"))
             else:
                 lines.append(("Mode       : Standalone (isolated config & projects/)", "yellow"))
-                lines.append(("Press 'k' on a secondary profile to link it onto a base.", "dim"))
+                lines.append(("Press 'e' on a secondary profile to link it onto a base.", "dim"))
             return lines
 
         if r.kind == "profile_new":
@@ -887,7 +886,14 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
             meta_bits.append("unlinked-only")
         if state.selected_keys:
             meta_bits.append(f"{len(state.selected_keys)} selected (Esc to clear)")
-        sub_txt = " " + (" · ".join(meta_bits) if meta_bits else "All active sessions · Tree view")
+        if meta_bits:
+            sub_txt = " " + " · ".join(meta_bits)
+        elif state.current_tab()[0] == "profiles":
+            sub_txt = " Profiles & Shared Config Families · Tab to browse sessions"
+        elif state.current_tab()[0] == "bridge":
+            sub_txt = " Remote Control pointers · 'f' to repair or reset"
+        else:
+            sub_txt = " All active sessions · Tree view"
         _safe_addnstr(stdscr, 1, 0, sub_txt.ljust(w), w, curses.A_DIM)
         _safe_addnstr(stdscr, 2, 0, "─" * w, w, curses.A_DIM)
 
@@ -946,17 +952,17 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
         tab_k = state.current_tab()[0]
         if tab_k == "profiles":
             keys_line = (
-                " ↑↓ Nav · n New Profile · e Link/Unlink Base · y Sync · u Unshare · x Remove · "
-                "Tab Switch View · d Doctor · w WebUI · ? Help · q Quit"
+                " ↑↓ Nav · n New Profile · e Link/Unlink · y Sync · u Unshare · x Remove · "
+                "Tab Sessions · d Doctor · w WebUI · ? Help · q Quit"
             )
         elif tab_k == "bridge":
             keys_line = (
-                " ↑↓ Nav · f Repair/Reset RC · / Filter · P Profiles · Tab Switch View · d Doctor · w WebUI · ? Help · q Quit"
+                " ↑↓ Nav · f Repair/Reset · N NewProf · P Profiles · Tab View · d Doctor · w WebUI · ? Help · q Quit"
             )
         else:
             keys_line = (
-                " ↑↓ Nav · ←→ Fold · Tab View · P Profiles · / Filter · Space Sel · S Subtree · "
-                "m Move · c Copy · l Relocate · i Import · g Resume · p Reparent · y Sync · w WebUI · ? Help · q Quit"
+                " ↑↓ Nav · Tab View · N NewProf · P Profiles · Space Sel · m Move · c Copy · l Reloc · "
+                "i Imp · g Res · p Reparent · y Sync · ? Help · q Quit"
             )
         _safe_addnstr(stdscr, h - 1, 0, keys_line, w, curses.A_DIM)
         stdscr.refresh()
@@ -1046,7 +1052,7 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
                     "  ↑/↓ or j/k       Move cursor",
                     "  PgUp / PgDn      Jump one page",
                     "  ←/→ or Enter     Collapse / expand repo or parent subtree",
-                    "  Tab / Shift-Tab  Switch between Desktop profiles, CLI, and Remote Control",
+                    "  Tab / Shift-Tab  Switch between Profiles, Desktop profiles, CLI, and Remote Control",
                     "  /                Filter sessions (keeps parent-child context intact)",
                     "  Space            Toggle select session for batch actions",
                     "  S                Select entire parent + descendants subtree (or whole repo)",
@@ -1438,8 +1444,8 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
                 except SystemExit as exc:
                     _modal_info(stdscr, "Repair Notice", str(exc).splitlines(), pairs)
 
-        # --- Create New Profile ('N', or 'n' on Profiles tab) ---
-        if ch == ord("N") or (ch == ord("n") and state.current_tab()[0] == "profiles"):
+        # --- Create New Profile ('n' or 'N' from any tab) ---
+        if ch in (ord("n"), ord("N")):
             import argparse
             import contextlib
             import io

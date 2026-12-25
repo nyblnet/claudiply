@@ -41,7 +41,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 ACCOUNT_STRIP_KEYS_SAME_ORG = (
     "bridgeSessionIds",
     "remoteMcpServersConfig",

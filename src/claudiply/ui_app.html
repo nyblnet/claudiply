@@ -333,8 +333,8 @@ input:focus, select:focus { border-color: var(--cyan); }
     </div>
 
     <div class="seg" role="tablist">
-      <button id="tabProfiles" onclick="setView('profiles')">Profiles <span id="profBadge"></span></button>
-      <button id="tabBoard" class="active" onclick="setView('board')">Board + Trees</button>
+      <button id="tabProfiles" class="active" onclick="setView('profiles')">Profiles <span id="profBadge"></span></button>
+      <button id="tabBoard" onclick="setView('board')">Board + Trees</button>
       <button id="tabGraph" onclick="setView('graph')">Interactive Graph</button>
       <button id="tabRc" onclick="setView('rc')">Remote Control <span id="rcBadge"></span></button>
     </div>
@@ -363,19 +363,19 @@ input:focus, select:focus { border-color: var(--cyan); }
     <button class="primary" onclick="openNewProfileModal()" title="Create a new Claude CLI (+ Desktop) profile">+ New Profile</button>
     <button id="btnSync" onclick="openSyncModal()">Sync</button>
     <button id="btnDoctor" class="doc-pill ok" onclick="openDoctorModal()">Doctor</button>
-    <button id="btnInspectorToggle" onclick="toggleInspector()" title="Show/hide right Inspector drawer">Inspector</button>
+    <button id="btnInspectorToggle" class="hidden" onclick="toggleInspector()" title="Show/hide right Inspector drawer">Inspector</button>
     <button onclick="loadState()" title="Refresh from disk">↻</button>
     <button onclick="toggleTheme()" title="Toggle light/dark theme">◐</button>
     <button class="ghost" onclick="shutdownServer()" title="Stop local claudiply ui server">Stop</button>
   </header>
 
-  <div class="repo-strip" id="repoStrip"></div>
+  <div class="repo-strip hidden" id="repoStrip"></div>
 
   <div class="main">
     <div class="workspace">
-      <div id="viewProfiles" class="prof-view hidden"></div>
+      <div id="viewProfiles" class="prof-view"></div>
 
-      <div id="viewBoard" class="board"></div>
+      <div id="viewBoard" class="board hidden"></div>
 
       <div id="viewGraph" class="graph-wrap hidden">
         <div class="graph-toolbar">
@@ -401,7 +401,7 @@ input:focus, select:focus { border-color: var(--cyan); }
       <div id="batchBar" class="batch-bar hidden"></div>
     </div>
 
-    <aside class="inspector" id="inspector">
+    <aside class="inspector hidden" id="inspector">
       <div class="insp-hdr">
         <strong id="inspTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Inspector</strong>
         <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
@@ -428,7 +428,7 @@ input:focus, select:focus { border-color: var(--cyan); }
 <script>
 const TOKEN = "__CLAUDIPLY_TOKEN__";
 let STATE = null;
-let VIEW = "board";
+let VIEW = "profiles";
 let DRAG_MODE = "move";
 let WITH_CHILDREN = true;
 let SHOW_ARCHIVED = false;
@@ -508,7 +508,10 @@ function setView(v) {
     document.getElementById("tab" + k[0].toUpperCase() + k.slice(1)).classList.toggle("active", k === v);
     document.getElementById("view" + k[0].toUpperCase() + k.slice(1)).classList.toggle("hidden", k !== v);
   });
-  document.getElementById("repoStrip").classList.toggle("hidden", v === "profiles" || v === "rc");
+  const isProf = v === "profiles";
+  document.getElementById("repoStrip").classList.toggle("hidden", isProf || v === "rc");
+  document.getElementById("inspector").classList.toggle("hidden", isProf || !INSPECTOR_OPEN);
+  document.getElementById("btnInspectorToggle").classList.toggle("hidden", isProf);
   if (v === "profiles") renderProfiles();
   if (v === "graph") renderGraph();
   if (v === "rc") renderRc();
@@ -527,12 +530,6 @@ async function loadState() {
     const rcBroken = STATE.bridges.filter(b => b.issues && b.issues.length).length;
     document.getElementById("rcBadge").textContent = rcBroken ? `(${rcBroken}!)` : STATE.bridges.length ? `(${STATE.bridges.length})` : "";
     document.getElementById("profBadge").textContent = `(${STATE.profiles.length})`;
-
-    // If a first-time user only has 0-1 profiles, land on Profiles view so Create/Link is obvious!
-    if (!window._INIT_VIEW_DONE) {
-      window._INIT_VIEW_DONE = true;
-      if (STATE.profiles.length <= 1) setView("profiles");
-    }
 
     // Graph profile selector
     const gSel = document.getElementById("graphProfileSel");

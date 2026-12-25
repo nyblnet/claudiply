@@ -53,8 +53,8 @@ claudiply ui
 
 Starts a localhost-only (`127.0.0.1`) stdlib HTTP server protected by a random per-session token and opens the workbench in your browser:
 
-- **Profiles View:** dedicated **Profiles** tab showing visual **Shared Config Families** vs **Standalone** profiles, a per-profile link matrix (`CLAUDE.md`, `settings.json`, `skills`, `plugins`, `projects`, `history.jsonl`), copyable launcher pills, and prominent **`+ Create New Profile`**, **`Link / Unlink Profile`**, **`Sync Desktop Sessions`**, **`Unshare`**, and **`Remove`** actions.
-- **Board + Collapsible Trees *(default when 2+ profiles exist)*:** side-by-side lanes for every **Desktop profile**, **CLI-only profile**, and **Claude Code CLI**, grouped by **Repo / CWD** with collapsible parent → child → grandchild trees, plus a `+ New / Link Profile` card at the end of the Board.
+- **Profiles View *(default)*:** dedicated **Profiles** tab showing visual **Shared Config Families** vs **Standalone** profiles, a per-profile link matrix (`CLAUDE.md`, `settings.json`, `skills`, `plugins`, `projects`, `history.jsonl`), copyable launcher pills, and prominent **`+ Create New Profile`**, **`Link / Unlink Profile`**, **`Sync Desktop Sessions`**, **`Unshare`**, and **`Remove`** actions.
+- **Board + Collapsible Trees:** side-by-side lanes for every **Desktop profile**, **CLI-only profile**, and **Claude Code CLI**, grouped by **Repo / CWD** with collapsible parent → child → grandchild trees, plus a `+ New / Link Profile` card at the end of the Board.
   - **Drag & drop** a session (or entire subtree with **Include children** enabled) across lanes to Move, Copy (hold `Alt` or toggle **Drag: Copy**), Import CLI → Desktop, or send Desktop → CLI.
   - **Drop onto any Repo pill** (top strip or repo header) to **Relocate CWD**.
   - **Drop onto another session card** in the same profile to **Reparent** it as a child.
@@ -69,7 +69,7 @@ claudiply tui
 ```
 
 A zero-dependency `curses` split-pane interface right in your terminal:
-- **Top tabs** switch across Desktop profiles, **CLI**, **Remote Control (`RC`)**, and a dedicated **Profiles** tab (jump there anytime with `P`) showing shared config families, symlink status, and launchers.
+- **Top tabs** start on the **Profiles** view (jump back anytime with `P`) showing shared config families, symlink status, and launchers, and switch across Desktop profiles, **CLI**, and **Remote Control (`RC`)**.
 - **Left pane** renders repo groups + collapsible parent–child trees (`←`/`→` fold, `/` filter keeping ancestors/descendants, `Space` multi-select, `S` select full subtree or repo).
 - **Right pane** shows live metadata, parent/children/peer linkages, transcript/worktree details, and the CLI resume command (or shared config matrix & profile actions on the **Profiles** tab).
 - **Context-aware keybinds** with dry-run plan confirmation modals: `m` Move · `c` Copy · `l` Relocate CWD · `i` Import CLI → Desktop · `g` Resume CLI · `p` Reparent/Detach · `P` Profiles tab (`n` New Profile · `e` Link/Unlink Base · `y` Sync · `u` Unshare · `x` Remove) · `f` Repair/Reset RC · `d` Doctor · `w` Open Web Workbench · `?` Help.

@@ -98,7 +98,7 @@ class ClaudiplyTestCase(unittest.TestCase):
     def test_version_and_no_personal_strings_in_help_or_source(self) -> None:
         for flag in ("--version", "-V"):
             res = self.run_cli(flag, desk_root=False)
-            self.assertEqual(res.stdout.strip(), "claudiply 0.4.0")
+            self.assertEqual(res.stdout.strip(), "claudiply 0.4.1")
 
         pkg_dir = REPO_ROOT / "src" / "claudiply"
         texts = [
@@ -1050,7 +1050,20 @@ class ClaudiplyTestCase(unittest.TestCase):
         os.environ["HOME"] = str(self.tmp)
         try:
             st = tui_mod.TuiState(desk_root=self.desk_root)
-            self.assertGreaterEqual(len(st.tabs), 3)  # Desk:work, CLI, RC
+            self.assertGreaterEqual(len(st.tabs), 4)  # Profiles, Desk:work, CLI, RC
+            # Default tab is Profiles
+            self.assertEqual(st.current_tab()[0], "profiles")
+            self.assertTrue(any(r.kind == "profile" for r in st.rows))
+            self.assertTrue(any(r.kind == "profile_new" for r in st.rows))
+            st.cursor = next(i for i, r in enumerate(st.rows) if r.kind == "profile")
+            p_insp = "\n".join(t for t, _ in st.inspector_lines())
+            self.assertIn("Shared Config Items", p_insp)
+            self.assertIn("Profile Actions", p_insp)
+            # Switch to Desk tab and verify tree/subtree/collapse
+            desk_tab_i = next(i for i, (tk, _, _) in enumerate(st.tabs) if tk == "desk")
+            st.tab_idx = desk_tab_i
+            st.cursor = 0
+            st.rebuild_rows()
             self.assertEqual([r.kind for r in st.rows], ["repo", "desk", "desk"])
             st.cursor = 1  # TUI Root
             cnt = st.select_subtree_current()
@@ -1060,16 +1073,6 @@ class ClaudiplyTestCase(unittest.TestCase):
             insp_txt = "\n".join(t for t, _ in st.inspector_lines())
             self.assertIn("TUI Root", insp_txt)
             self.assertIn("TUI Child", insp_txt)
-            # Switch to Profiles tab and verify family/profile rows & inspector
-            prof_tab_i = next(i for i, (tk, _, _) in enumerate(st.tabs) if tk == "profiles")
-            st.tab_idx = prof_tab_i
-            st.rebuild_rows()
-            self.assertTrue(any(r.kind == "profile" for r in st.rows))
-            self.assertTrue(any(r.kind == "profile_new" for r in st.rows))
-            st.cursor = next(i for i, r in enumerate(st.rows) if r.kind == "profile")
-            p_insp = "\n".join(t for t, _ in st.inspector_lines())
-            self.assertIn("Shared Config Items", p_insp)
-            self.assertIn("Profile Actions", p_insp)
         finally:
             if old_home is not None:
                 os.environ["HOME"] = old_home
@@ -1104,6 +1107,8 @@ class ClaudiplyTestCase(unittest.TestCase):
         rc = proc.wait(timeout=5)
         self.assertEqual(rc, 0, f"TUI exited with {rc}")
         self.assertIn(b"claudiply", out)
+        self.assertIn(b"New Profile", out)
+        self.assertIn(b"NewProf", out)
 
     def test_web_ui_server_api_auth_and_end_to_end_actions(self) -> None:
         import sys as _sys
@@ -1174,6 +1179,7 @@ class ClaudiplyTestCase(unittest.TestCase):
                 html = resp.read().decode("utf-8")
             self.assertIn("claudiply", html)
             self.assertIn(tok, html)
+            self.assertIn('let VIEW = "profiles";', html)
 
             def _req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
                 data = json.dumps(body).encode("utf-8") if body is not None else None
