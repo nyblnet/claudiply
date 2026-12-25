@@ -225,11 +225,43 @@ input:focus, select:focus { border-color: var(--cyan); }
 .g-sub { fill: var(--muted); font-size: 10.5px; font-family: var(--mono); }
 .g-pill-txt { fill: var(--cyan); font-size: 10px; font-weight: 600; font-family: var(--mono); }
 
-/* Remote Control view */
+/* Remote Control & Profiles views */
 .rc-view { flex: 1; overflow-y: auto; padding: 14px; display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 12px; align-content: start; }
 .rc-card { background: var(--bg-2); border: 1px solid var(--border); border-radius: 11px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 .rc-card.broken { border-color: rgba(241,106,106,.5); }
 .rc-card.live { border-color: rgba(76,195,138,.45); }
+
+.prof-view { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 16px; }
+.prof-hero {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 14px 16px; background: var(--bg-2); border: 1px solid var(--border); border-radius: 12px;
+}
+.prof-hero h2 { margin: 0 0 3px 0; font-size: 16px; }
+.prof-hero p { margin: 0; color: var(--muted); font-size: 12.5px; }
+.prof-hero-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+.family-box {
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
+  display: flex; flex-direction: column; gap: 12px;
+}
+.family-box.shared { border-color: rgba(86, 194, 214, 0.35); }
+.family-hdr { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.family-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+.prof-card {
+  background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 13px;
+  display: flex; flex-direction: column; gap: 9px;
+}
+.prof-card.add-card {
+  border-style: dashed; background: transparent; align-items: center; justify-content: center;
+  min-height: 160px; text-align: center; cursor: pointer; color: var(--muted); gap: 6px;
+}
+.prof-card.add-card:hover { border-color: var(--accent); color: var(--text); background: var(--accent-soft); }
+.link-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+.prof-card-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; padding-top: 4px; border-top: 1px solid var(--border); }
+.lane-add {
+  flex: 0 0 230px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+  border: 1.5px dashed var(--border); border-radius: 12px; padding: 20px; text-align: center; color: var(--muted);
+}
+.lane-add:hover { border-color: var(--accent); background: var(--accent-soft); }
 .code-box {
   font-family: var(--mono); font-size: 11px; background: var(--bg); border: 1px solid var(--border);
   border-radius: 7px; padding: 7px 9px; overflow-x: auto; white-space: pre; color: var(--cyan);
@@ -301,6 +333,7 @@ input:focus, select:focus { border-color: var(--cyan); }
     </div>
 
     <div class="seg" role="tablist">
+      <button id="tabProfiles" onclick="setView('profiles')">Profiles <span id="profBadge"></span></button>
       <button id="tabBoard" class="active" onclick="setView('board')">Board + Trees</button>
       <button id="tabGraph" onclick="setView('graph')">Interactive Graph</button>
       <button id="tabRc" onclick="setView('rc')">Remote Control <span id="rcBadge"></span></button>
@@ -340,6 +373,8 @@ input:focus, select:focus { border-color: var(--cyan); }
 
   <div class="main">
     <div class="workspace">
+      <div id="viewProfiles" class="prof-view hidden"></div>
+
       <div id="viewBoard" class="board"></div>
 
       <div id="viewGraph" class="graph-wrap hidden">
@@ -469,10 +504,12 @@ function onSearch(v) {
 }
 function setView(v) {
   VIEW = v;
-  ["board","graph","rc"].forEach(k => {
+  ["profiles","board","graph","rc"].forEach(k => {
     document.getElementById("tab" + k[0].toUpperCase() + k.slice(1)).classList.toggle("active", k === v);
     document.getElementById("view" + k[0].toUpperCase() + k.slice(1)).classList.toggle("hidden", k !== v);
   });
+  document.getElementById("repoStrip").classList.toggle("hidden", v === "profiles" || v === "rc");
+  if (v === "profiles") renderProfiles();
   if (v === "graph") renderGraph();
   if (v === "rc") renderRc();
 }
@@ -489,6 +526,13 @@ async function loadState() {
 
     const rcBroken = STATE.bridges.filter(b => b.issues && b.issues.length).length;
     document.getElementById("rcBadge").textContent = rcBroken ? `(${rcBroken}!)` : STATE.bridges.length ? `(${STATE.bridges.length})` : "";
+    document.getElementById("profBadge").textContent = `(${STATE.profiles.length})`;
+
+    // If a first-time user only has 0-1 profiles, land on Profiles view so Create/Link is obvious!
+    if (!window._INIT_VIEW_DONE) {
+      window._INIT_VIEW_DONE = true;
+      if (STATE.profiles.length <= 1) setView("profiles");
+    }
 
     // Graph profile selector
     const gSel = document.getElementById("graphProfileSel");
@@ -514,11 +558,149 @@ async function loadState() {
 function renderAll() {
   if (!STATE) return;
   renderRepoStrip();
+  renderProfiles();
   renderBoard();
   if (VIEW === "graph") renderGraph();
   if (VIEW === "rc") renderRc();
   renderInspector();
   renderBatchBar();
+}
+
+/* ---------- View 0: Profiles & Shared Config Families ---------- */
+function renderProfiles() {
+  const el = document.getElementById("viewProfiles");
+  if (!STATE) return;
+
+  // Group profiles by projectsRealpath into Shared Families vs Isolated
+  const families = new Map();
+  for (const p of STATE.profiles) {
+    const key = p.projectsRealpath || ("iso:" + p.name);
+    if (!families.has(key)) families.set(key, []);
+    families.get(key).push(p);
+  }
+  const sharedGroups = [];
+  const isolatedProfs = [];
+  for (const [k, members] of families.entries()) {
+    if (members.length > 1) sharedGroups.push({ key: k, members });
+    else isolatedProfs.push(members[0]);
+  }
+
+  function renderProfileCard(p) {
+    const typeBadge = p.isCliOnly
+      ? `<span class="badge green">CLI only</span>`
+      : p.isSignedIn
+      ? `<span class="badge cyan">CLI + Desktop</span>`
+      : `<span class="badge amber">Desktop (unsigned)</span>`;
+
+    const linkPills = (p.links || []).map(lk => {
+      if (lk.state === "linked") {
+        const who = lk.ownerProfile ? ` → ${lk.ownerProfile}` : " (linked)";
+        return `<span class="badge cyan" title="${esc(lk.target || '')}">${esc(lk.item)}${esc(who)}</span>`;
+      }
+      if (lk.state === "broken") {
+        return `<span class="badge red" title="Broken link: ${esc(lk.target || '')}">${esc(lk.item)} (broken!)</span>`;
+      }
+      if (lk.state === "local") {
+        return `<span class="badge" title="Local to ${esc(p.name)}">${esc(lk.item)}</span>`;
+      }
+      return `<span class="badge" style="opacity:.45" title="Not present">${esc(lk.item)}</span>`;
+    }).join("");
+
+    const launchers = [p.cliLauncher, p.deskLauncher].filter(Boolean);
+    const launchHtml = launchers.length
+      ? launchers.map(l => `<button style="padding:2px 7px;font-size:11px;font-family:var(--mono);" title="Copy launcher command" onclick="copyText(${jsArg(l)})">📋 ${esc(l)}</button>`).join(" ")
+      : `<span style="color:var(--muted);font-size:11.5px;">(no wrapper scripts)</span>`;
+
+    return `
+      <div class="prof-card">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong style="font-size:14.5px;">${esc(p.name)}</strong>
+          ${typeBadge}
+          ${p.linkedBase ? `<span class="badge purple">mapped → ${esc(p.linkedBase)}</span>` : `<span class="badge">base / standalone</span>`}
+          ${p.hasSymlinkedSessions ? `<span class="badge red">symlinked sessions!</span>` : ""}
+        </div>
+        <div class="kv">
+          <span class="k">Account</span><span class="v sans">${esc(p.email || (p.isSignedIn ? (p.accountUuid || "").slice(0, 8) + "…" : "(not signed in yet)"))}</span>
+          <span class="k">CLI dir</span><span class="v">${esc(p.cliDir)}</span>
+          ${p.deskDir ? `<span class="k">Desktop dir</span><span class="v">${esc(p.deskDir)}</span>` : ""}
+          ${p.isSignedIn ? `<span class="k">Sessions</span><span class="v sans">${p.activeSessions} active${p.archivedSessions ? ` (+${p.archivedSessions} archived)` : ""}</span>` : ""}
+        </div>
+        <div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px;font-weight:600;">Shared Config &amp; Projects</div>
+          <div class="link-pills">${linkPills}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span style="font-size:11px;color:var(--muted);font-weight:600;">Launchers:</span>
+          ${launchHtml}
+        </div>
+        <div class="prof-card-acts">
+          <button onclick="openNewProfileModal(${jsArg(p.name)})">+ New mapped from ${esc(p.name)}</button>
+          ${p.canLink ? `<button onclick="openLinkProfileModal(${jsArg(p.name)}, ${jsArg(p.linkedBase || '')})">${p.linkedBase ? "Relink / Unlink…" : "Link to Base…"}</button>` : ""}
+          ${p.hasSymlinkedSessions ? `<button class="danger" onclick="planAndConfirm({action:'unshare', profile:${jsArg(p.name)}, copySessions:true})">Unshare Sessions</button>` : ""}
+          ${p.canRemove ? `<button class="danger" onclick="openRemoveProfileModal(${jsArg(p.name)})">Remove…</button>` : ""}
+        </div>
+      </div>
+    `;
+  }
+
+  let sectionsHtml = "";
+  for (const fam of sharedGroups) {
+    const names = fam.members.map(m => m.name);
+    const signedDesks = fam.members.filter(m => m.isSignedIn);
+    const syncPairs = [];
+    for (let i = 0; i < signedDesks.length; i++) {
+      for (let j = i + 1; j < signedDesks.length; j++) {
+        syncPairs.push([signedDesks[i].name, signedDesks[j].name]);
+      }
+    }
+    const syncBtns = syncPairs.slice(0, 3).map(([a, b]) =>
+      `<button class="primary" style="padding:3px 9px;font-size:12px;" onclick="planAndConfirm({action:'sync', profileA:${jsArg(a)}, profileB:${jsArg(b)}})">Sync ${esc(a)} ↔ ${esc(b)}</button>`
+    ).join("");
+    sectionsHtml += `
+      <section class="family-box shared">
+        <div class="family-hdr">
+          <span class="badge cyan">Shared Family</span>
+          <strong>${esc(names.join("  ↔  "))}</strong>
+          <span style="color:var(--muted);font-size:12px;">Share CLAUDE.md, settings, skills, plugins &amp; projects/ — separate OAuth logins &amp; usage caps</span>
+          <span class="spacer"></span>
+          ${syncBtns}
+        </div>
+        <div class="family-grid">${fam.members.map(renderProfileCard).join("")}</div>
+      </section>
+    `;
+  }
+
+  sectionsHtml += `
+    <section class="family-box">
+      <div class="family-hdr">
+        <span class="badge">Standalone / Isolated Profiles</span>
+        <span style="color:var(--muted);font-size:12px;">Own isolated projects/ &amp; config (click <b>Link to Base…</b> on any secondary profile to share config)</span>
+      </div>
+      <div class="family-grid">
+        ${isolatedProfs.map(renderProfileCard).join("")}
+        <div class="prof-card add-card" onclick="openNewProfileModal()">
+          <div style="font-size:26px;line-height:1;">＋</div>
+          <strong style="font-size:14px;color:var(--text);">Create New Profile</strong>
+          <div style="font-size:12px;max-width:240px;">Map a second account onto an existing profile, or spin up a standalone sandbox.</div>
+        </div>
+      </div>
+    </section>
+  `;
+
+  el.innerHTML = `
+    <div class="prof-hero">
+      <div>
+        <h2>Claude Profiles &amp; Linkages</h2>
+        <p>Create mapped or standalone CLI + Desktop profiles, link/unlink shared config &amp; projects, sync Desktop sidebars, or safely remove secondary profiles.</p>
+      </div>
+      <div class="prof-hero-acts">
+        <button class="primary" onclick="openNewProfileModal()">+ Create New Profile</button>
+        ${STATE.profiles.some(p => p.canLink) ? `<button onclick="openLinkProfileModal()">Link / Unlink Profile…</button>` : ""}
+        <button onclick="openSyncModal()">Sync Desktop Sessions…</button>
+      </div>
+    </div>
+    ${sectionsHtml}
+  `;
 }
 
 function getTreeMap(profile) {
@@ -782,6 +964,18 @@ function renderBoard() {
       </div>
       <div class="lane-body">${cliCards}</div>
     </section>
+  `);
+
+  // Clear "+ New / Link Profile" lane card at the end of the Board
+  html.push(`
+    <div class="lane-add">
+      <div style="font-size:26px;line-height:1;">＋</div>
+      <strong style="color:var(--text);font-size:14px;">Profiles &amp; Links</strong>
+      <div style="font-size:12px;line-height:1.45;">Create a new account profile, link shared config/projects, or manage families.</div>
+      <button class="primary" onclick="openNewProfileModal()">+ New Profile</button>
+      ${STATE.profiles.some(p => p.canLink) ? `<button onclick="openLinkProfileModal()">Link / Unlink…</button>` : ""}
+      <button class="ghost" onclick="setView('profiles')">Open Profiles View →</button>
+    </div>
   `);
 
   board.innerHTML = html.join("");
@@ -1437,8 +1631,8 @@ function openSyncModal() {
   );
 }
 
-function openNewProfileModal() {
-  const existing = STATE.profiles.map(p => `<option value="${esc(p.name)}">${esc(p.name)} — ${esc(p.email || p.cliDir)}</option>`).join("");
+function openNewProfileModal(defaultBase = null) {
+  const existing = STATE.profiles.map(p => `<option value="${esc(p.name)}" ${defaultBase === p.name ? "selected" : ""}>${esc(p.name)} — ${esc(p.email || p.cliDir)}</option>`).join("");
   openModal(
     "Create New Claude Profile",
     `
@@ -1467,6 +1661,50 @@ function openNewProfileModal() {
     `<button onclick="closeModal()">Cancel</button>
      <button class="primary" onclick="submitNewProfileModal()">Preview Plan →</button>`
   );
+}
+
+function openLinkProfileModal(defaultProf = "", currentBase = "") {
+  const linkable = STATE.profiles.filter(p => p.canLink);
+  if (!linkable.length) { toast("Create a secondary profile first — 'default' is always the root base.", true); return; }
+  const chosenProf = defaultProf || linkable[0].name;
+  const profOpts = linkable.map(p => `<option value="${esc(p.name)}" ${p.name === chosenProf ? "selected" : ""}>${esc(p.name)} (${esc(p.email || p.cliDir)})</option>`).join("");
+  const baseOpts = STATE.profiles.map(p => `<option value="${esc(p.name)}" ${p.name === (currentBase || "default") ? "selected" : ""}>Link onto ${esc(p.name)} (${esc(p.email || p.cliDir)})</option>`).join("");
+  openModal(
+    "Link or Unlink Profile Config & Projects",
+    `
+      <div style="color:var(--muted);line-height:1.45;">
+        Linking shares <code>CLAUDE.md</code>, <code>settings.json</code>, <code>skills/</code>, <code>plugins/</code>, <code>projects/</code>, and <code>history.jsonl</code> with a base profile while keeping OAuth logins separate. Existing non-empty local items are safely backed up to <code>.pre-link-*</code> when Force is checked.
+      </div>
+      <div class="form-row">
+        <label>Secondary profile to link / unlink</label>
+        <select id="selLinkProf">${profOpts}</select>
+      </div>
+      <div class="form-row">
+        <label>Target linkage</label>
+        <select id="selLinkBase" onchange="document.getElementById('rowUnlinkCopy').classList.toggle('hidden', this.value !== '__unlink__')">
+          ${baseOpts}
+          <option value="__unlink__">Unlink → make standalone (independent config &amp; projects)</option>
+        </select>
+      </div>
+      <label id="rowUnlinkCopy" class="toggle-chip hidden"><input type="checkbox" id="chkUnlinkCopy" checked> Copy currently linked files/folders locally when unlinking</label>
+    `,
+    `<button onclick="closeModal()">Cancel</button>
+     <button class="primary" onclick="submitLinkProfileModal()">Preview Plan →</button>`
+  );
+}
+
+function submitLinkProfileModal() {
+  const profile = document.getElementById("selLinkProf").value;
+  const baseVal = document.getElementById("selLinkBase").value;
+  const unlink = baseVal === "__unlink__";
+  if (!unlink && profile === baseVal) { toast("Cannot link a profile onto itself.", true); return; }
+  planAndConfirm({
+    action: "link-profile",
+    profile,
+    baseProfile: unlink ? null : baseVal,
+    unlink,
+    copyData: unlink && document.getElementById("chkUnlinkCopy").checked,
+  });
 }
 
 function submitNewProfileModal() {

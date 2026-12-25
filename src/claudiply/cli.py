@@ -41,7 +41,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 ACCOUNT_STRIP_KEYS_SAME_ORG = (
     "bridgeSessionIds",
     "remoteMcpServersConfig",
@@ -5773,6 +5773,296 @@ def cmd_remove_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]
     return 0
 
 
+def inspect_profile_links(
+    cli_dir: Path,
+    all_cli_dirs: Optional[Dict[str, Path]] = None,
+) -> List[Dict[str, Any]]:
+    """Inspect each SHARED_CLI_ITEMS entry in cli_dir to show whether it is linked to a base profile, local, broken, or missing."""
+    if all_cli_dirs is None:
+        _, all_cli_dirs = discover_cli_accounts()
+    # Map realpath of each profile's cli_dir -> profile name
+    real_owners: Dict[str, str] = {}
+    for pname, pdir in sorted(all_cli_dirs.items()):
+        if pdir.is_dir():
+            rp = os.path.realpath(pdir)
+            if rp not in real_owners or pname == "default":
+                real_owners[rp] = pname
+
+    out: List[Dict[str, Any]] = []
+    self_rp = os.path.realpath(cli_dir) if cli_dir.exists() else ""
+    for item, kind in SHARED_CLI_ITEMS:
+        p = cli_dir / item
+        is_lnk = p.is_symlink() or is_dir_link(p)
+        if is_lnk:
+            target = os.path.realpath(p)
+            broken = not Path(target).exists()
+            owner: Optional[str] = None
+            parent_rp = os.path.realpath(Path(target).parent)
+            if parent_rp in real_owners:
+                owner = real_owners[parent_rp]
+            out.append({
+                "item": item,
+                "kind": kind,
+                "state": "broken" if broken else "linked",
+                "target": short_path(target),
+                "ownerProfile": owner,
+            })
+        elif p.exists():
+            # Also detect Windows hardlinked files sharing same inode/stat with another profile
+            state = "local"
+            owner = None
+            if kind == "file" and self_rp:
+                try:
+                    st = p.stat()
+                    for rp_other, pname_other in real_owners.items():
+                        if rp_other == self_rp:
+                            continue
+                        cand = Path(rp_other) / item
+                        if cand.is_file():
+                            cst = cand.stat()
+                            if cst.st_ino and cst.st_ino == st.st_ino and cst.st_dev == st.st_dev:
+                                state = "linked"
+                                owner = pname_other
+                                break
+                except OSError:
+                    pass
+            out.append({
+                "item": item,
+                "kind": kind,
+                "state": state,
+                "target": short_path(str(p)),
+                "ownerProfile": owner,
+            })
+        else:
+            out.append({
+                "item": item,
+                "kind": kind,
+                "state": "missing",
+                "target": None,
+                "ownerProfile": None,
+            })
+    return out
+
+
+def cmd_link_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Link an existing Claude profile's shared config/projects onto a base profile (or --unlink into standalone)."""
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    os_name = args.os_override or detect_os_name()
+    bin_dir = (
+        Path(os.path.expanduser(str(args.bin_dir)))
+        if args.bin_dir
+        else default_bin_dir(os_name)
+    )
+    _, cli_dirs = discover_cli_accounts()
+    desk_by_name = {p.name: p for p in profiles}
+    all_names = sorted(set(cli_dirs.keys()) | set(desk_by_name.keys()))
+
+    raw_prof = args.profile
+    if not raw_prof:
+        candidates = [n for n in all_names if n != "default"]
+        if not candidates:
+            raise SystemExit("error: no secondary profiles found to link/unlink.")
+        if not is_tty:
+            raise SystemExit("error: specify <profile> to link (or --unlink).")
+        print(f"\n{ST.bold('Which profile do you want to link/unlink?')}")
+        for i, n in enumerate(candidates, 1):
+            print(f"  {ST.bold(str(i))}. {ST.cyan(n)}")
+        try:
+            pick = input(f"\nChoose [1-{len(candidates)} or name, q]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 130
+        if pick.lower() in ("q", "quit", ""):
+            return 0
+        raw_prof = candidates[int(pick) - 1] if (pick.isdigit() and 1 <= int(pick) <= len(candidates)) else pick
+
+    target_name, target_cli_dir = resolve_cli_profile_dir(raw_prof)
+    if target_name == "default":
+        raise SystemExit("error: refusing to re-link the 'default' profile (~/.claude). Link a secondary profile onto 'default' instead.")
+    if not target_cli_dir.exists():
+        target_cli_dir.mkdir(parents=True, exist_ok=True) if not args.dry_run else None
+
+    unlink_mode = bool(getattr(args, "unlink", False))
+
+    if unlink_mode:
+        links_info = inspect_profile_links(target_cli_dir, cli_dirs)
+        linked_items = [x for x in links_info if x["state"] in ("linked", "broken")]
+        print(f"\n{ST.bold(f'Plan: UNLINK profile {target_name!r} -> standalone')}")
+        print(f"  CLI Dir  : {short_path(str(target_cli_dir))}")
+        if not linked_items:
+            print(f"  {ST.dim('Profile already has no shared links.')}")
+            return 0
+        for x in linked_items:
+            copy_note = " (copy current contents locally)" if (args.copy_data and x["state"] == "linked") else " (replace with clean local dir/file)"
+            print(f"  Unlink   : {x['item']} -> {x['target']}{copy_note}")
+        has_desk = target_name in desk_by_name
+        if has_desk:
+            print(f"  Launcher : update claude-desk-{target_name} CLAUDE_CONFIG_DIR -> {short_path(str(target_cli_dir))}")
+        if args.dry_run:
+            print(f"\n{ST.dim('[dry-run] No changes made.')}")
+            return 0
+        if not args.yes:
+            if not is_tty:
+                raise SystemExit("error: pass --yes to confirm in non-interactive mode (or --dry-run to preview).")
+            if not confirm(f"Unlink '{target_name}' into a standalone profile?"):
+                print("Cancelled.")
+                return 0
+        for x in linked_items:
+            dst = target_cli_dir / x["item"]
+            real_src = Path(os.path.realpath(dst)) if (dst.is_symlink() or is_dir_link(dst)) else None
+            if is_dir_link(dst):
+                remove_dir_link(dst)
+            elif dst.is_symlink():
+                dst.unlink()
+            if args.copy_data and real_src and real_src.exists():
+                if real_src.is_dir():
+                    shutil.copytree(real_src, dst)
+                elif real_src.is_file():
+                    shutil.copy2(real_src, dst)
+            elif x["kind"] == "dir":
+                dst.mkdir(parents=True, exist_ok=True)
+        if has_desk and not args.no_bin:
+            scripts = _launcher_scripts_for_profile(
+                os_name, target_name, target_cli_dir, desk_by_name[target_name].desk_dir,
+                with_desk=True, bin_dir=bin_dir, desk_cli_dir=target_cli_dir,
+            )
+            for lpath, content, is_exec in scripts:
+                if "desk" in lpath.name:
+                    lpath.parent.mkdir(parents=True, exist_ok=True)
+                    lpath.write_text(content, encoding="utf-8")
+                    if is_exec:
+                        try:
+                            lpath.chmod(0o755)
+                        except OSError:
+                            pass
+        print(f"\n{ST.green(f'Done! {target_name!r} is now a standalone profile.')}")
+        return 0
+
+    # Link mode: map target_name onto base_profile
+    raw_base = args.base_profile
+    if not raw_base:
+        base_cands = [n for n in all_names if n != target_name]
+        if not base_cands:
+            raise SystemExit("error: no base profile available to link onto.")
+        if not is_tty:
+            raise SystemExit("error: specify <base-profile> to link onto (or pass --unlink).")
+        print(f"\n{ST.bold(f'Link {target_name!r} onto which base profile?')}")
+        for i, n in enumerate(base_cands, 1):
+            print(f"  {ST.bold(str(i))}. {ST.cyan(n)}")
+        try:
+            pick = input(f"\nChoose [1-{len(base_cands)} or name, q]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 130
+        if pick.lower() in ("q", "quit", ""):
+            return 0
+        raw_base = base_cands[int(pick) - 1] if (pick.isdigit() and 1 <= int(pick) <= len(base_cands)) else pick
+
+    base_name, base_cli_dir = resolve_cli_profile_dir(raw_base)
+    if base_cli_dir == target_cli_dir:
+        raise SystemExit(f"error: cannot link profile '{target_name}' onto itself.")
+    if not base_cli_dir.is_dir():
+        raise SystemExit(f"error: base CLI profile directory does not exist: {base_cli_dir}")
+
+    actions: List[Tuple[str, str, Path, Path, str]] = []  # (item, kind, src, dst, status)
+    conflicts: List[str] = []
+    for item, kind in SHARED_CLI_ITEMS:
+        src = _unroll_base_item(base_cli_dir, item)
+        dst = target_cli_dir / item
+        if not src.exists() and kind == "file":
+            actions.append((item, kind, src, dst, "skip_missing"))
+            continue
+        if (dst.is_symlink() or is_dir_link(dst)) and os.path.realpath(dst) == os.path.realpath(src):
+            actions.append((item, kind, src, dst, "already_linked"))
+            continue
+        if dst.is_symlink() or is_dir_link(dst):
+            actions.append((item, kind, src, dst, "relink"))
+        elif dst.exists():
+            is_empty_dir = dst.is_dir() and not any(dst.iterdir())
+            if is_empty_dir:
+                actions.append((item, kind, src, dst, "replace_empty"))
+            else:
+                actions.append((item, kind, src, dst, "backup_and_link"))
+                conflicts.append(item)
+        else:
+            actions.append((item, kind, src, dst, "create_link"))
+
+    resolved_proj_src = _unroll_base_item(base_cli_dir, "projects")
+    desk_cli_dir = Path(os.path.realpath(resolved_proj_src)).parent if resolved_proj_src.exists() else _resolve_desktop_config_dir(base_cli_dir)
+    has_desk = target_name in desk_by_name
+
+    print(f"\n{ST.bold(f'Plan: LINK profile {target_name!r} -> {base_name!r}')}")
+    print(f"  Profile  : {short_path(str(target_cli_dir))}")
+    print(f"  Base     : {short_path(str(base_cli_dir))}")
+    for item, kind, src, dst, status in actions:
+        if status == "already_linked":
+            print(f"  {item:<15} {ST.green('already linked')} -> {short_path(str(src))}")
+        elif status == "skip_missing":
+            print(f"  {item:<15} {ST.dim('not present in base (skipped)')}")
+        elif status == "backup_and_link":
+            print(f"  {item:<15} {ST.yellow('backup existing local -> .pre-link-* & link')} -> {short_path(str(src))}")
+        else:
+            print(f"  {item:<15} link -> {short_path(str(src))}")
+    if has_desk:
+        print(f"  Launcher : update claude-desk-{target_name} CLAUDE_CONFIG_DIR -> {short_path(str(desk_cli_dir))}")
+    if conflicts and not args.force:
+        print(f"\n  {ST.yellow('Note:')} existing local item(s) ({', '.join(conflicts)}) will be backed up to .pre-link-* (pass --force to proceed).")
+
+    if args.dry_run:
+        print(f"\n{ST.dim('[dry-run] No changes made.')}")
+        return 0
+    if conflicts and not args.force:
+        raise SystemExit(
+            f"error: profile '{target_name}' already has local non-empty data for: {', '.join(conflicts)}.\n"
+            f"Pass --force to safely move them to <item>.pre-link-<timestamp> backups and link to '{base_name}'."
+        )
+    if not args.yes:
+        if not is_tty:
+            raise SystemExit("error: pass --yes to confirm in non-interactive mode (or --dry-run to preview).")
+        if not confirm(f"Link '{target_name}' onto '{base_name}'?"):
+            print("Cancelled.")
+            return 0
+
+    target_cli_dir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    for item, kind, src, dst, status in actions:
+        if status in ("already_linked", "skip_missing"):
+            continue
+        if kind == "dir" and not src.exists():
+            src.mkdir(parents=True, exist_ok=True)
+        if status == "relink":
+            if is_dir_link(dst):
+                remove_dir_link(dst)
+            elif dst.is_symlink():
+                dst.unlink()
+        elif status == "replace_empty":
+            dst.rmdir()
+        elif status == "backup_and_link":
+            bak = dst.parent / f"{dst.name}.pre-link-{ts}"
+            dst.rename(bak)
+        _create_platform_link(src, dst, kind, os_name)
+
+    if has_desk and not args.no_bin:
+        scripts = _launcher_scripts_for_profile(
+            os_name, target_name, target_cli_dir, desk_by_name[target_name].desk_dir,
+            with_desk=True, bin_dir=bin_dir, desk_cli_dir=desk_cli_dir,
+        )
+        for lpath, content, is_exec in scripts:
+            if "desk" in lpath.name:
+                lpath.parent.mkdir(parents=True, exist_ok=True)
+                lpath.write_text(content, encoding="utf-8")
+                if is_exec:
+                    try:
+                        lpath.chmod(0o755)
+                    except OSError:
+                        pass
+
+    print(f"\n{ST.green(f'Done! Linked {target_name!r} onto {base_name!r}.')}")
+    if has_desk and base_name in desk_by_name:
+        print(ST.dim(f"Next: run 'claudiply sync {base_name} {target_name}' to sync Desktop Code sessions too."))
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Remote Control bridge-pointer.json inspection, rewriting, and reattach
 # ---------------------------------------------------------------------------
@@ -7823,6 +8113,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
     p_rm.add_argument("-f", "--force", action="store_true", help="Proceed even if Desktop window is currently open")
 
+    p_lp = sub.add_parser(
+        "link-profile",
+        aliases=["map-profile", "link-profiles"],
+        help="Link an existing profile's shared config/projects onto a base profile (or --unlink into standalone)",
+    )
+    p_lp.add_argument("profile", nargs="?", help="Secondary profile name to link or unlink (cannot be 'default')")
+    p_lp.add_argument("base_profile", nargs="?", help="Existing base profile to share CLAUDE.md/settings/skills/plugins/projects with")
+    p_lp.add_argument("--unlink", "--standalone", dest="unlink", action="store_true", help="Unlink shared symlinks so the profile becomes standalone")
+    p_lp.add_argument("--copy-data", action="store_true", help="With --unlink, copy currently linked files/folders locally instead of starting empty")
+    p_lp.add_argument("--bin-dir", type=Path, default=None, help="Override directory for launcher scripts")
+    p_lp.add_argument("--no-bin", action="store_true", help="Do not update Desktop launcher script")
+    p_lp.add_argument("--os", dest="os_override", choices=["macos", "linux", "windows"], default=None, help="Override OS detection")
+    p_lp.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview plan without modifying files")
+    p_lp.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+    p_lp.add_argument("-f", "--force", action="store_true", help="Back up existing non-empty local files/dirs to .pre-link-* and replace with links")
+
     p_prof = sub.add_parser("profiles", aliases=["p"], help="List discovered Claude CLI & Desktop profiles")
     p_prof.add_argument("--json", action="store_true", help="Output JSON")
 
@@ -8071,6 +8377,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_new_profile(args, profiles)
     if args.cmd in ("remove-profile", "rm-profile", "delete-profile"):
         return cmd_remove_profile(args, profiles)
+    if args.cmd in ("link-profile", "map-profile", "link-profiles"):
+        return cmd_link_profile(args, profiles)
     if args.cmd in ("profiles", "p"):
         return cmd_profiles(args, profiles)
     if args.cmd in ("list", "ls"):

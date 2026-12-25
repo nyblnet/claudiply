@@ -98,7 +98,7 @@ class ClaudiplyTestCase(unittest.TestCase):
     def test_version_and_no_personal_strings_in_help_or_source(self) -> None:
         for flag in ("--version", "-V"):
             res = self.run_cli(flag, desk_root=False)
-            self.assertEqual(res.stdout.strip(), "claudiply 0.3.1")
+            self.assertEqual(res.stdout.strip(), "claudiply 0.4.0")
 
         pkg_dir = REPO_ROOT / "src" / "claudiply"
         texts = [
@@ -111,7 +111,7 @@ class ClaudiplyTestCase(unittest.TestCase):
             self.run_cli("--help", desk_root=False).stdout,
         ]
         for sub in (
-            "new-profile", "remove-profile", "profiles", "list", "show",
+            "new-profile", "remove-profile", "link-profile", "profiles", "list", "show",
             "move", "copy", "import-cli", "resume", "relocate",
             "tree", "reparent", "tui", "ui",
             "sync", "unshare", "bridge", "doctor",
@@ -1060,6 +1060,16 @@ class ClaudiplyTestCase(unittest.TestCase):
             insp_txt = "\n".join(t for t, _ in st.inspector_lines())
             self.assertIn("TUI Root", insp_txt)
             self.assertIn("TUI Child", insp_txt)
+            # Switch to Profiles tab and verify family/profile rows & inspector
+            prof_tab_i = next(i for i, (tk, _, _) in enumerate(st.tabs) if tk == "profiles")
+            st.tab_idx = prof_tab_i
+            st.rebuild_rows()
+            self.assertTrue(any(r.kind == "profile" for r in st.rows))
+            self.assertTrue(any(r.kind == "profile_new" for r in st.rows))
+            st.cursor = next(i for i, r in enumerate(st.rows) if r.kind == "profile")
+            p_insp = "\n".join(t for t, _ in st.inspector_lines())
+            self.assertIn("Shared Config Items", p_insp)
+            self.assertIn("Profile Actions", p_insp)
         finally:
             if old_home is not None:
                 os.environ["HOME"] = old_home
@@ -1236,20 +1246,49 @@ class ClaudiplyTestCase(unittest.TestCase):
             self.assertEqual(c_det, 200)
             self.assertNotIn("spawnedFrom", json.loads((work.sdir / f"{c_sid}.json").read_text(encoding="utf-8")))
 
-            # 8. Profile lifecycle via Web API: new-profile (mapped) + remove-profile (keeps shared base, refuses default)
+            # 8. Profile lifecycle via Web API: new-profile (standalone) -> link-profile -> unlink -> remove-profile
             (base_cli / "projects" / "precious.txt").write_text("safe", encoding="utf-8")
             c_np, d_np = _req("POST", "/api/execute", {
                 "action": "new-profile",
                 "name": "webprof",
-                "baseProfile": "default",
-                "standalone": False,
+                "standalone": True,
                 "cliOnly": False,
                 "binDir": str(self.bin_dir),
             })
             self.assertEqual(c_np, 200, f"new-profile failed: {d_np}")
-            self.assertTrue((self.tmp / ".claude-webprof" / "projects").is_symlink())
+            self.assertTrue((self.tmp / ".claude-webprof").is_dir())
+            self.assertFalse((self.tmp / ".claude-webprof" / "projects").is_symlink())
             self.assertTrue((self.bin_dir / "claude-webprof").is_file())
             self.assertTrue((self.bin_dir / "claude-desk-webprof").is_file())
+
+            # Link standalone profile onto default via Web API
+            c_lk, d_lk = _req("POST", "/api/execute", {
+                "action": "link-profile",
+                "profile": "webprof",
+                "baseProfile": "default",
+                "binDir": str(self.bin_dir),
+                "force": True,
+            })
+            self.assertEqual(c_lk, 200, f"link-profile failed: {d_lk}")
+            self.assertTrue((self.tmp / ".claude-webprof" / "projects").is_symlink())
+
+            # Verify /api/state exposes link matrix & linkedBase
+            st_c2, st_d2 = _req("GET", "/api/state")
+            self.assertEqual(st_c2, 200)
+            wp_state = next(p for p in st_d2["profiles"] if p["name"] == "webprof")
+            self.assertEqual(wp_state["linkedBase"], "default")
+            self.assertTrue(any(x["item"] == "projects" and x["state"] == "linked" for x in wp_state["links"]))
+
+            # Unlink back to standalone
+            c_ul, d_ul = _req("POST", "/api/execute", {
+                "action": "link-profile",
+                "profile": "webprof",
+                "unlink": True,
+                "copyData": False,
+                "binDir": str(self.bin_dir),
+            })
+            self.assertEqual(c_ul, 200, f"unlink failed: {d_ul}")
+            self.assertFalse((self.tmp / ".claude-webprof" / "projects").is_symlink())
 
             # Refuses removing default profile
             c_rmdef, d_rmdef = _req("POST", "/api/execute", {"action": "remove-profile", "name": "default"})

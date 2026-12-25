@@ -106,6 +106,7 @@ class TuiState:
             1 for b in self.broken_bridges if "corrupt_json" in b.issues or "missing_with_backup" in b.issues
         )
         self.tabs.append(("bridge", f"RC ({rc_total})", None))
+        self.tabs.append(("profiles", f"Profiles ({len(self.all_profiles)})", None))
 
         if self.tab_idx >= len(self.tabs):
             self.tab_idx = 0
@@ -298,6 +299,58 @@ class TuiState:
                         payload={"pointer": None, "broken": b},
                     )
                 )
+
+        elif tab_kind == "profiles":
+            _, cli_dirs_map = core.discover_cli_accounts()
+            families: Dict[str, List[core.ProfileHandle]] = {}
+            for h in self.all_profiles:
+                rp = os.path.realpath(h.projects_dir) if h.projects_dir.exists() else f"iso:{h.name}"
+                families.setdefault(rp, []).append(h)
+
+            for rp, members in sorted(families.items(), key=lambda kv: (-len(kv[1]), kv[1][0].name)):
+                if len(members) > 1:
+                    fam_lbl = "Shared Family: " + " ↔ ".join(m.name for m in members)
+                    rows.append(TreeRow(kind="family", key=f"fam:{rp}", label=fam_lbl, accent="cyan", payload=members))
+                else:
+                    rows.append(TreeRow(kind="family", key=f"fam:{rp}", label=f"Standalone / Isolated: {members[0].name}", accent="yellow", payload=members))
+                for h in members:
+                    if q and q not in h.name.lower() and q not in (h.email or "").lower():
+                        continue
+                    links = core.inspect_profile_links(h.cli_dir, cli_dirs_map)
+                    linked_base = next((x["ownerProfile"] for x in links if x["item"] == "projects" and x["state"] == "linked" and x["ownerProfile"]), None)
+                    badges: List[str] = []
+                    if h.is_cli_only:
+                        badges.append("CLI-only")
+                    elif h.has_desktop:
+                        badges.append("CLI+Desk")
+                    else:
+                        badges.append("Desk-unsigned")
+                    if linked_base:
+                        badges.append(f"->{linked_base}")
+                    if h.desk and h.desk.sessions_dir and core.is_dir_link(h.desk.sessions_dir):
+                        badges.append("symlink!")
+                    cnt_str = f"{len(self.sessions_by_prof.get(h.name, []))}s" if h.has_desktop else "-"
+                    rows.append(
+                        TreeRow(
+                            kind="profile",
+                            key=f"prof:{h.name}",
+                            label=f"{h.name}  ({h.email or core.short_path(str(h.cli_dir))})",
+                            prefix="  ├─ ",
+                            badges=badges,
+                            age=cnt_str,
+                            accent="green" if h.is_cli_only else ("cyan" if h.has_desktop else "yellow"),
+                            payload={"handle": h, "links": links, "linked_base": linked_base},
+                        )
+                    )
+            rows.append(
+                TreeRow(
+                    kind="profile_new",
+                    key="prof:__new__",
+                    label="+ Create New Profile  (press Enter or 'n')",
+                    accent="green",
+                    payload=None,
+                )
+            )
 
         self.rows = rows
         if not self.rows:
@@ -496,6 +549,71 @@ class TuiState:
                 lines.append(("", ""))
                 lines.append(("CLI Resume ('g')", "bold"))
                 lines.append((f"  {cmd_s}", "dim"))
+            return lines
+
+        if r.kind == "family":
+            members = r.payload
+            lines.append(("Profile Family", "bold"))
+            lines.append(("", ""))
+            names = ", ".join(m.name for m in members)
+            lines.append((f"Members    : {names}", "cyan"))
+            if len(members) > 1:
+                lines.append(("Shared     : CLAUDE.md, settings, skills, plugins, projects/", "green"))
+                lines.append(("Isolated   : OAuth login, usage limits, Desktop sidebar", "dim"))
+                lines.append(("", ""))
+                lines.append(("Press 'y' to two-way sync Desktop sessions across this family.", "dim"))
+            else:
+                lines.append(("Mode       : Standalone (isolated config & projects/)", "yellow"))
+                lines.append(("Press 'k' on a secondary profile to link it onto a base.", "dim"))
+            return lines
+
+        if r.kind == "profile_new":
+            lines.append(("Create New Claude Profile", "bold"))
+            lines.append(("", ""))
+            lines.append(("Press Enter or 'n' to create a new profile:", "green"))
+            lines.append(("  • Mapped onto an existing profile (shares skills/projects)", ""))
+            lines.append(("  • Or Standalone (completely isolated sandbox)", ""))
+            lines.append(("  • Choose CLI + Claude Desktop or CLI-only", ""))
+            return lines
+
+        if r.kind == "profile":
+            h: core.ProfileHandle = r.payload["handle"]
+            links: List[Dict[str, Any]] = r.payload["links"]
+            linked_base: Optional[str] = r.payload["linked_base"]
+            lines.append((f"Profile: {h.name}", "bold"))
+            lines.append(("", ""))
+            ptype = "CLI only" if h.is_cli_only else ("CLI + Desktop" if h.has_desktop else "Desktop (not signed in)")
+            lines.append((f"Type       : {ptype}", "cyan"))
+            lines.append((f"Account    : {h.email or (h.account_uuid[:8] + '…' if h.account_uuid else '(none)')}", ""))
+            lines.append((f"CLI Dir    : {core.short_path(str(h.cli_dir))}", "dim"))
+            if h.desk:
+                lines.append((f"Desk Dir   : {core.short_path(str(h.desk.desk_dir))}", "dim"))
+            if h.cli_launcher or (h.desk and h.desk.launcher):
+                lnchs = [x for x in (h.cli_launcher, h.desk.launcher if h.desk else None) if x]
+                lines.append((f"Launchers  : {', '.join(lnchs)}", "green"))
+            lines.append((f"Mapping    : {'linked -> ' + linked_base if linked_base else 'base / standalone'}", "cyan" if linked_base else ""))
+            lines.append(("", ""))
+            lines.append(("Shared Config Items", "bold"))
+            for lk in links:
+                st_s = lk["state"]
+                if st_s == "linked":
+                    who = f" -> {lk['ownerProfile']}" if lk["ownerProfile"] else ""
+                    lines.append((f"  ✓ {lk['item']:<14} linked{who}", "cyan"))
+                elif st_s == "broken":
+                    lines.append((f"  ! {lk['item']:<14} BROKEN LINK", "red"))
+                elif st_s == "local":
+                    lines.append((f"  • {lk['item']:<14} local", "dim"))
+                else:
+                    lines.append((f"  - {lk['item']:<14} (absent)", "dim"))
+            lines.append(("", ""))
+            lines.append(("Profile Actions", "bold"))
+            lines.append(("  n  Create new profile (map from here or standalone)", "green"))
+            if h.name != "default":
+                lines.append(("  e  Link to a base profile (or Unlink -> standalone)", "cyan"))
+                lines.append(("  x  Safely remove this profile (keeps base data)", "yellow"))
+            lines.append(("  y  Two-way sync Desktop sessions between two profiles", ""))
+            if h.desk and h.desk.sessions_dir and core.is_dir_link(h.desk.sessions_dir):
+                lines.append(("  u  Unshare symlinked Desktop session directory!", "red"))
             return lines
 
         if r.kind == "bridge":
@@ -825,10 +943,21 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
         # --- Bottom Status & Keybind Bar ---
         _safe_addnstr(stdscr, h - 3, 0, "─" * w, w, curses.A_DIM)
         _safe_addnstr(stdscr, h - 2, 0, f" {state.status_msg}", w, curses.color_pair(pairs["cyan"]))
-        keys_line = (
-            " ↑↓ Nav · ←→ Fold · Tab View · / Filter · Space Sel · S Subtree · "
-            "m Move · c Copy · l Relocate · i Import · g Resume · p Reparent · N NewProf · X RmProf · y Sync · f FixRC · w WebUI · ? Help · q Quit"
-        )
+        tab_k = state.current_tab()[0]
+        if tab_k == "profiles":
+            keys_line = (
+                " ↑↓ Nav · n New Profile · e Link/Unlink Base · y Sync · u Unshare · x Remove · "
+                "Tab Switch View · d Doctor · w WebUI · ? Help · q Quit"
+            )
+        elif tab_k == "bridge":
+            keys_line = (
+                " ↑↓ Nav · f Repair/Reset RC · / Filter · P Profiles · Tab Switch View · d Doctor · w WebUI · ? Help · q Quit"
+            )
+        else:
+            keys_line = (
+                " ↑↓ Nav · ←→ Fold · Tab View · P Profiles · / Filter · Space Sel · S Subtree · "
+                "m Move · c Copy · l Relocate · i Import · g Resume · p Reparent · y Sync · w WebUI · ? Help · q Quit"
+            )
         _safe_addnstr(stdscr, h - 1, 0, keys_line, w, curses.A_DIM)
         stdscr.refresh()
 
@@ -849,7 +978,20 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
             if state.rows:
                 state.cursor = max(0, state.cursor - max(1, body_h - 2))
         elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT, 10, 13, curses.KEY_ENTER):
-            state.toggle_collapse()
+            cur_r = state.current_row()
+            if cur_r and cur_r.kind == "profile_new" and ch in (10, 13, curses.KEY_ENTER):
+                ch = ord("N")  # handled below by New Profile flow
+            else:
+                state.toggle_collapse()
+        elif ch == ord("P"):
+            for ti, (tk, _, _) in enumerate(state.tabs):
+                if tk == "profiles":
+                    state.tab_idx = ti
+                    state.cursor = 0
+                    state.scroll = 0
+                    state.rebuild_rows()
+                    state.status_msg = "Profiles view: press 'n' New, 'e' Link/Unlink, 'y' Sync, 'x' Remove."
+                    break
         elif ch == 9:  # Tab
             state.tab_idx = (state.tab_idx + 1) % len(state.tabs)
             state.cursor = 0
@@ -920,8 +1062,10 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
                     "  i                Import CLI session(s) into a Claude Desktop profile",
                     "  g                Resume Desktop or CLI session in Claude Code CLI",
                     "  p                Reparent a Desktop session under a new parent or detach to root",
-                    "  N                Create a new Claude profile (CLI + Desktop or CLI-only, mapped or standalone)",
-                    "  X                Safely remove a secondary Claude profile (keeps shared base data)",
+                    "  P                Jump straight to the Profiles tab (manage families & links)",
+                    "  n / N            Create a new Claude profile (CLI + Desktop or CLI-only, mapped or standalone)",
+                    "  e / E            Link a secondary profile onto a base profile (or Unlink -> standalone)",
+                    "  x / X            Safely remove a secondary Claude profile (keeps shared base data)",
                     "  f                Repair / restore or reset a broken Remote Control pointer",
                     "  y                Two-way sync two Desktop profiles",
                     "  d                Show `claudiply doctor` health report",
@@ -1294,8 +1438,8 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
                 except SystemExit as exc:
                     _modal_info(stdscr, "Repair Notice", str(exc).splitlines(), pairs)
 
-        # --- Create New Profile ('N') ---
-        elif ch == ord("N"):
+        # --- Create New Profile ('N', or 'n' on Profiles tab) ---
+        if ch == ord("N") or (ch == ord("n") and state.current_tab()[0] == "profiles"):
             import argparse
             import contextlib
             import io
@@ -1303,9 +1447,12 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
             new_name = _modal_input(stdscr, "Create New Claude Profile", "New profile name (e.g. work2, personal):", pairs)
             if not new_name:
                 continue
+            cur_r = state.current_row()
+            cur_prof = cur_r.payload["handle"].name if (cur_r and cur_r.kind == "profile") else None
+            ordered_handles = sorted(state.all_profiles, key=lambda h: (0 if h.name == cur_prof else 1, h.name))
             base_opts: List[Tuple[str, Optional[str]]] = [
                 (f"Map onto '{h.name}' ({h.email or h.cli_dir})", h.name)
-                for h in state.all_profiles
+                for h in ordered_handles
             ]
             base_opts.append(("Standalone (completely isolated — no shared links)", "__standalone__"))
             picked_base = _modal_pick(stdscr, f"Config & projects mapping for '{new_name}':", base_opts, pairs)
@@ -1361,8 +1508,93 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
                 except SystemExit as exc:
                     _modal_info(stdscr, "Create Profile Error", str(exc).splitlines(), pairs)
 
-        # --- Remove Secondary Profile ('X') ---
-        elif ch == ord("X"):
+        # --- Link / Unlink Secondary Profile ('e' on Profiles tab or 'E' anywhere) ---
+        elif ch == ord("E") or (ch == ord("e") and state.current_tab()[0] == "profiles"):
+            import argparse
+            import contextlib
+            import io
+
+            linkable = [h for h in state.all_profiles if h.name != "default"]
+            if not linkable:
+                state.status_msg = "Create a secondary profile first — 'default' is always the root base."
+                continue
+            cur_r = state.current_row()
+            if cur_r and cur_r.kind == "profile" and cur_r.payload["handle"].name != "default":
+                tgt_prof = cur_r.payload["handle"].name
+            else:
+                tgt_prof = _modal_pick(stdscr, "Link or unlink which secondary profile?", [(h.label(), h.name) for h in linkable], pairs)
+            if not tgt_prof:
+                continue
+            base_choices: List[Tuple[str, str]] = [
+                (f"Link onto '{h.name}' ({h.email or h.cli_dir})", h.name)
+                for h in state.all_profiles if h.name != tgt_prof
+            ]
+            base_choices.append(("Unlink -> make standalone (copy current files locally)", "__unlink_copy__"))
+            base_choices.append(("Unlink -> make standalone (clean empty folders)", "__unlink_empty__"))
+            picked_tgt = _modal_pick(stdscr, f"Target linkage for '{tgt_prof}':", base_choices, pairs)
+            if not picked_tgt:
+                continue
+            is_unlink = picked_tgt.startswith("__unlink_")
+            ns = argparse.Namespace(
+                profile=tgt_prof,
+                base_profile=None if is_unlink else picked_tgt,
+                unlink=is_unlink,
+                copy_data=(picked_tgt == "__unlink_copy__"),
+                bin_dir=None,
+                no_bin=False,
+                os_override=None,
+                dry_run=True,
+                yes=True,
+                force=True,
+            )
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    core.cmd_link_profile(ns, state.desk_profiles)
+            except SystemExit as exc:
+                _modal_info(stdscr, "Link Profile Blocked", str(exc).splitlines(), pairs)
+                continue
+            preview = [re.sub(r"\x1b\[[0-9;]*m", "", ln) for ln in buf.getvalue().splitlines() if ln.strip()]
+            if state.dry_run:
+                _modal_info(stdscr, "Dry-Run Preview", preview, pairs)
+                continue
+            if _modal_confirm(stdscr, f"Confirm {'Unlink' if is_unlink else 'Link'} Profile '{tgt_prof}'", preview, pairs):
+                ns.dry_run = False
+                buf2 = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(buf2), contextlib.redirect_stderr(buf2):
+                        core.cmd_link_profile(ns, state.desk_profiles)
+                    state.reload()
+                    state.status_msg = f"Updated linkage for profile '{tgt_prof}'."
+                except SystemExit as exc:
+                    _modal_info(stdscr, "Link Profile Error", str(exc).splitlines(), pairs)
+
+        # --- Unshare symlinked Desktop session directory ('u' on Profiles tab) ---
+        elif ch == ord("u") and state.current_tab()[0] == "profiles":
+            import argparse
+            import contextlib
+            import io
+
+            linked = [p for p in state.desk_profiles if p.sessions_dir and core.is_dir_link(p.sessions_dir)]
+            if not linked:
+                state.status_msg = "No Desktop profiles have a symlinked session folder (all good!)."
+                continue
+            target_p = linked[0] if len(linked) == 1 else _modal_pick(stdscr, "Unshare which Desktop profile?", [(p.label(), p) for p in linked], pairs)
+            if not target_p:
+                continue
+            if _modal_confirm(stdscr, f"Confirm Unshare '{target_p.name}'", [f"Convert symlinked Desktop sessions dir for '{target_p.name}' to a real directory (copying sessions)?"], pairs):
+                ns = argparse.Namespace(profile=target_p.name, copy_sessions=True, dry_run=state.dry_run, yes=True, force=False)
+                buf = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        core.cmd_unshare(ns, state.desk_profiles)
+                    state.reload()
+                    state.status_msg = f"Converted '{target_p.name}' sessions folder to a real directory."
+                except SystemExit as exc:
+                    _modal_info(stdscr, "Unshare Error", str(exc).splitlines(), pairs)
+
+        # --- Remove Secondary Profile ('X', or 'x' on Profiles tab) ---
+        elif ch == ord("X") or (ch == ord("x") and state.current_tab()[0] == "profiles"):
             import argparse
             import contextlib
             import io

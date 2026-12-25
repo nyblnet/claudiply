@@ -53,11 +53,11 @@ claudiply ui
 
 Starts a localhost-only (`127.0.0.1`) stdlib HTTP server protected by a random per-session token and opens the workbench in your browser:
 
-- **Board + Collapsible Trees *(default)*:** side-by-side lanes for every **Desktop profile**, **CLI-only profile**, and **Claude Code CLI**, grouped by **Repo / CWD** with collapsible parent → child → grandchild trees.
+- **Profiles View:** dedicated **Profiles** tab showing visual **Shared Config Families** vs **Standalone** profiles, a per-profile link matrix (`CLAUDE.md`, `settings.json`, `skills`, `plugins`, `projects`, `history.jsonl`), copyable launcher pills, and prominent **`+ Create New Profile`**, **`Link / Unlink Profile`**, **`Sync Desktop Sessions`**, **`Unshare`**, and **`Remove`** actions.
+- **Board + Collapsible Trees *(default when 2+ profiles exist)*:** side-by-side lanes for every **Desktop profile**, **CLI-only profile**, and **Claude Code CLI**, grouped by **Repo / CWD** with collapsible parent → child → grandchild trees, plus a `+ New / Link Profile` card at the end of the Board.
   - **Drag & drop** a session (or entire subtree with **Include children** enabled) across lanes to Move, Copy (hold `Alt` or toggle **Drag: Copy**), Import CLI → Desktop, or send Desktop → CLI.
   - **Drop onto any Repo pill** (top strip or repo header) to **Relocate CWD**.
   - **Drop onto another session card** in the same profile to **Reparent** it as a child.
-  - **Profile management built in:** click **`+ New Profile`** to create mapped or standalone CLI/Desktop profiles, **Unshare** legacy symlinked session folders, or click **`✕`** on any secondary lane to safely remove it (keeping shared base data intact).
 - **Interactive Graph View:** pan/zoom SVG canvas visualizing `spawnedFrom` (solid), `forkedFromSessionId` / `startChain` (dashed), and optional `peerReceipts` (dotted) links. Click any node to highlight its lineage and select its full subtree.
 - **Remote Control View:** inspect live, dead, stale, or broken `bridge-pointer.json` server sessions with one-click **Repair / Restore** and **Reset & Rescue to Desktop**.
 - **Dry-run Plan Modal:** every drop or action previews exact changes and warnings before touching disk.
@@ -69,10 +69,10 @@ claudiply tui
 ```
 
 A zero-dependency `curses` split-pane interface right in your terminal:
-- **Top tabs** switch across Desktop profiles, **CLI**, and **Remote Control (`RC`)**.
+- **Top tabs** switch across Desktop profiles, **CLI**, **Remote Control (`RC`)**, and a dedicated **Profiles** tab (jump there anytime with `P`) showing shared config families, symlink status, and launchers.
 - **Left pane** renders repo groups + collapsible parent–child trees (`←`/`→` fold, `/` filter keeping ancestors/descendants, `Space` multi-select, `S` select full subtree or repo).
-- **Right pane** shows live metadata, parent/children/peer linkages, transcript/worktree details, and the CLI resume command.
-- **Single-key actions** with dry-run plan confirmation modals: `m` Move · `c` Copy · `l` Relocate CWD · `i` Import CLI → Desktop · `g` Resume CLI · `p` Reparent/Detach · `N` New Profile · `X` Remove Profile · `f` Repair/Reset RC · `y` Sync · `d` Doctor · `w` Open Web Workbench · `?` Help.
+- **Right pane** shows live metadata, parent/children/peer linkages, transcript/worktree details, and the CLI resume command (or shared config matrix & profile actions on the **Profiles** tab).
+- **Context-aware keybinds** with dry-run plan confirmation modals: `m` Move · `c` Copy · `l` Relocate CWD · `i` Import CLI → Desktop · `g` Resume CLI · `p` Reparent/Detach · `P` Profiles tab (`n` New Profile · `e` Link/Unlink Base · `y` Sync · `u` Unshare · `x` Remove) · `f` Repair/Reset RC · `d` Doctor · `w` Open Web Workbench · `?` Help.
 
 ### 3. Guided Wizard & Scriptable CLI (`claudiply`)
 
@@ -138,6 +138,7 @@ Global flags work before or after subcommands: `-n` / `--dry-run` (preview witho
 | Command | What it does |
 | --- | --- |
 | `claudiply new-profile [name] [base]` | Create a CLI + Desktop profile mapped onto `base` (or `--standalone`, `--cli-only`, `--desk`, `--desk-base <profile>`, `--no-desk-config`, `--bin-dir <dir>`). Aliases: `new`, `create-profile`. |
+| `claudiply link-profile [profile] [base]` | Link an existing secondary profile's shared config & `projects/` onto `base` (safely backing up non-empty local files to `.pre-link-*` with `--force` and updating its Desktop launcher), or `--unlink` (`--copy-data`) to make it standalone. Aliases: `map-profile`, `link-profiles`. |
 | `claudiply remove-profile [name]` | Safely remove a secondary profile and its launchers. Always unlinks symlinks and Windows junctions *before* deleting profile-local directories so shared base data is never touched. Refuses to delete `default`. Supports `--keep-data`, `--cli-only`, `--desk-only`. Aliases: `rm-profile`, `delete-profile`. |
 | `claudiply profiles [--json]` | Show all discovered `CLI + Desktop`, `Desktop only`, and `CLI only` profiles, active accounts, session counts, and shared project families. Alias: `p`. |
 

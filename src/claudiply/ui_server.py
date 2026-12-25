@@ -41,6 +41,7 @@ def build_ui_state(
     """Build complete JSON snapshot of profiles, trees, CLI sessions, bridges, repos, and doctor."""
     desk_profiles = core.discover_profiles(desk_root=desk_root)
     all_profiles = core.discover_all_profiles(desk_profiles)
+    _, cli_dirs_map = core.discover_cli_accounts()
     os_name = core.detect_os_name()
 
     # Map shared projects/ families
@@ -161,6 +162,18 @@ def build_ui_state(
                 })
             desktop_trees[h.name] = {"roots": graph.roots, "nodes": nodes_out}
 
+        links_list = core.inspect_profile_links(h.cli_dir, cli_dirs_map)
+        linked_base = None
+        for lk_item in links_list:
+            if lk_item["item"] == "projects" and lk_item["state"] == "linked" and lk_item["ownerProfile"]:
+                linked_base = lk_item["ownerProfile"]
+                break
+        if not linked_base:
+            for lk_item in links_list:
+                if lk_item["state"] == "linked" and lk_item["ownerProfile"]:
+                    linked_base = lk_item["ownerProfile"]
+                    break
+
         profiles_out.append({
             "name": h.name,
             "label": h.label(),
@@ -169,14 +182,18 @@ def build_ui_state(
             "isSignedIn": h.has_desktop,
             "hasSymlinkedSessions": bool(h.desk and h.desk.sessions_dir and core.is_dir_link(h.desk.sessions_dir)),
             "canRemove": h.name != "default",
+            "canLink": h.name != "default",
             "hasCli": h.cli_dir.is_dir(),
             "isCliOnly": h.is_cli_only,
             "email": h.email or None,
             "accountUuid": h.account_uuid,
             "orgUuid": h.org_uuid,
             "cliDir": core.short_path(str(h.cli_dir)),
+            "deskDir": core.short_path(str(h.desk.desk_dir)) if h.desk else None,
             "projectsRealpath": rp,
             "sharedPeers": peers,
+            "linkedBase": linked_base,
+            "links": links_list,
             "activeSessions": active_cnt,
             "archivedSessions": arch_cnt,
             "cliLauncher": h.cli_launcher,
@@ -704,6 +721,44 @@ def handle_action(
                 "message": f"Converted '{prof_name}' sessions folder to a real directory.",
                 "details": out_lines[:30],
                 "warnings": [],
+                "count": 1,
+            }
+
+        # 9. Link existing profile onto a base profile (or unlink -> standalone)
+        if action == "link-profile":
+            prof_name = str(body.get("profile") or "").strip()
+            unlink = bool(body.get("unlink", False))
+            base_prof = None if unlink else (str(body.get("baseProfile") or "").strip() or None)
+            copy_data = bool(body.get("copyData", False))
+            bin_dir_raw = body.get("binDir")
+            if not prof_name:
+                return {"ok": False, "error": "Choose a secondary profile to link or unlink."}
+            if not unlink and not base_prof:
+                return {"ok": False, "error": "Choose a base profile to link onto, or select Unlink."}
+            ns = argparse.Namespace(
+                profile=prof_name,
+                base_profile=base_prof,
+                unlink=unlink,
+                copy_data=copy_data,
+                bin_dir=Path(bin_dir_raw) if bin_dir_raw else None,
+                no_bin=bool(body.get("noBin", False)),
+                os_override=None,
+                dry_run=not execute,
+                yes=True,
+                force=force,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                core.cmd_link_profile(ns, desk_profiles)
+            out_lines = [_strip_ansi(ln).rstrip() for ln in buf.getvalue().splitlines() if ln.strip()]
+            warnings = [ln.strip() for ln in out_lines if "backup existing local" in ln or "pre-link" in ln]
+            summary = f"UNLINK profile '{prof_name}' -> standalone" if unlink else f"LINK profile '{prof_name}' -> '{base_prof}'"
+            return {
+                "ok": True,
+                "summary": summary,
+                "message": f"Unlinked '{prof_name}' into standalone." if unlink else f"Linked '{prof_name}' onto '{base_prof}'.",
+                "details": out_lines[:40],
+                "warnings": warnings,
                 "count": 1,
             }
 
