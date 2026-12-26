@@ -269,7 +269,10 @@ class ClaudiplyTestCase(unittest.TestCase):
         self.run_cli("new-profile", "work2", "work", "--os", "macos", "--yes")
         w2_cli = self.tmp / ".claude-work2"
         self.assertTrue((w2_cli / "projects").is_symlink())
-        self.assertEqual(os.readlink(w2_cli / "projects"), str(base_cli / "projects"))
+        raw_link = os.readlink(w2_cli / "projects")
+        if raw_link.startswith("\\\\?\\"):
+            raw_link = raw_link[4:]
+        self.assertEqual(os.path.normcase(raw_link), os.path.normcase(str(base_cli / "projects")))
         self.assertTrue((self.desk_root / "Claude-Work2" / "claude_desktop_config.json").is_file())
         self.assertTrue((self.bin_dir / "claude-work2").is_file())
         self.assertTrue((self.bin_dir / "claude-desk-work2").is_file())

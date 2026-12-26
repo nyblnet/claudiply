@@ -5328,8 +5328,10 @@ def _unroll_base_item(base_dir: Path, item: str) -> Path:
     resolve so new profiles point directly at the real owner rather than creating link chains."""
     cand = base_dir / item
     if cand.is_symlink() or is_dir_link(cand):
-        target = Path(os.path.realpath(cand))
-        return target
+        rp = os.path.realpath(cand)
+        if rp.startswith("\\\\?\\") and not rp.startswith("\\\\?\\UNC\\"):
+            rp = rp[4:]
+        return Path(rp)
     return cand
 
 
