@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import threading
 import urllib.parse
 import webbrowser
@@ -771,6 +772,26 @@ def handle_action(
         return {"ok": False, "error": str(exc)}
 
 
+def _load_ui_html() -> str:
+    """Load ui_app.html from disk, zipapp/package resources, or frozen bundle."""
+    html_path = Path(__file__).with_name("ui_app.html")
+    if html_path.is_file():
+        return html_path.read_text(encoding="utf-8")
+    try:
+        import importlib.resources as _res
+
+        pkg = __package__ or "claudiply"
+        return _res.files(pkg).joinpath("ui_app.html").read_text(encoding="utf-8")
+    except Exception:
+        pass
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cand = Path(meipass) / "claudiply" / "ui_app.html"
+        if cand.is_file():
+            return cand.read_text(encoding="utf-8")
+    raise SystemExit(f"error: Web UI asset missing at {html_path}")
+
+
 def create_ui_server(
     desk_root: Optional[Path] = None,
     host: str = "127.0.0.1",
@@ -779,9 +800,7 @@ def create_ui_server(
 ) -> Tuple[ThreadingHTTPServer, str, str]:
     """Create (but do not block on serve_forever) a token-protected localhost UI server."""
     auth_token = token or secrets.token_urlsafe(24)
-    html_path = Path(__file__).with_name("ui_app.html")
-    if not html_path.is_file():
-        raise SystemExit(f"error: Web UI asset missing at {html_path}")
+    _load_ui_html()  # fail fast if asset is missing
 
     class ClaudiplyUIHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:  # silence noisy access logs
@@ -812,7 +831,7 @@ def create_ui_server(
                     self.end_headers()
                     self.wfile.write(b"Forbidden: open the tokenized URL printed by `claudiply ui`.\n")
                     return
-                html = html_path.read_text(encoding="utf-8").replace("__CLAUDIPLY_TOKEN__", auth_token)
+                html = _load_ui_html().replace("__CLAUDIPLY_TOKEN__", auth_token)
                 raw = html.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Iterator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI_PATH = REPO_ROOT / "src" / "claudiply" / "cli.py"
@@ -24,20 +27,62 @@ class ClaudiplyTestCase(unittest.TestCase):
         # Put a dummy `claude` binary on a clean PATH so doctor doesn't depend on host PATH
         self.fake_claude = self.bin_dir / "claude"
         self.fake_claude.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        self.fake_claude.chmod(0o755)
+        try:
+            self.fake_claude.chmod(0o755)
+        except OSError:
+            pass
+        if os.name == "nt":
+            (self.bin_dir / "claude.cmd").write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+            base_path = os.environ.get("PATH", "")
+            test_path = f"{self.bin_dir}{os.pathsep}{base_path}"
+        else:
+            test_path = f"{self.bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"
         self.env = {
             **os.environ,
             "HOME": str(self.tmp),
-            "PATH": f"{self.bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "USERPROFILE": str(self.tmp),
+            "APPDATA": str(self.desk_root),
+            "PATH": test_path,
             "NO_COLOR": "1",
         }
         self.env.pop("XDG_CONFIG_HOME", None)
+
+    @contextlib.contextmanager
+    def _override_home(self) -> Iterator[None]:
+        keys = ("HOME", "USERPROFILE", "APPDATA")
+        old = {k: os.environ.get(k) for k in keys}
+        os.environ["HOME"] = str(self.tmp)
+        os.environ["USERPROFILE"] = str(self.tmp)
+        os.environ["APPDATA"] = str(self.desk_root)
+        try:
+            yield
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def _symlink(self, src: Path, dst: Path, is_dir: bool = False) -> None:
+        if os.name == "nt":
+            if is_dir and src.exists():
+                subprocess.run(
+                    ["cmd.exe", "/c", "mklink", "/J", str(dst), str(src)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                return
+            os.symlink(str(src), str(dst), target_is_directory=is_dir)
+        else:
+            os.symlink(str(src), str(dst))
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def run_cli(self, *args: str, check: bool = True, desk_root: bool = True) -> subprocess.CompletedProcess:
-        cmd = ["python3", str(CLI_PATH)]
+        cmd = [sys.executable, str(CLI_PATH)]
         if desk_root:
             cmd.extend(["--desk-root", str(self.desk_root)])
         cmd.extend(args)
@@ -98,7 +143,7 @@ class ClaudiplyTestCase(unittest.TestCase):
     def test_version_and_no_personal_strings_in_help_or_source(self) -> None:
         for flag in ("--version", "-V"):
             res = self.run_cli(flag, desk_root=False)
-            self.assertEqual(res.stdout.strip(), "claudiply 0.4.1")
+            self.assertEqual(res.stdout.strip(), "claudiply 0.4.2")
 
         pkg_dir = REPO_ROOT / "src" / "claudiply"
         texts = [
@@ -156,8 +201,8 @@ class ClaudiplyTestCase(unittest.TestCase):
         personal_cli = self._seed_base_cli("personal")
         cli_only = self.tmp / ".claude-cli2"
         cli_only.mkdir()
-        os.symlink(personal_cli / "projects", cli_only / "projects")
-        os.symlink(personal_cli / "settings.json", cli_only / "settings.json")
+        self._symlink(personal_cli / "projects", cli_only / "projects", is_dir=True)
+        self._symlink(personal_cli / "settings.json", cli_only / "settings.json", is_dir=False)
 
         self._seed_desk_profile(
             "default",
@@ -190,8 +235,15 @@ class ClaudiplyTestCase(unittest.TestCase):
         base_cli = self._seed_base_cli("default")
         work_cli = self.tmp / ".claude-work"
         work_cli.mkdir()
-        for item in ("CLAUDE.md", "history.jsonl", "plugins", "projects", "settings.json", "skills"):
-            os.symlink(base_cli / item, work_cli / item)
+        for item, is_d in (
+            ("CLAUDE.md", False),
+            ("history.jsonl", False),
+            ("plugins", True),
+            ("projects", True),
+            ("settings.json", False),
+            ("skills", True),
+        ):
+            self._symlink(base_cli / item, work_cli / item, is_dir=is_d)
         self._seed_desk_profile(
             "work",
             "11111111-1111-1111-1111-111111111111",
@@ -280,7 +332,7 @@ class ClaudiplyTestCase(unittest.TestCase):
         work2_cli = self.tmp / ".claude-work2"
         for cdir in (work_cli, work2_cli):
             cdir.mkdir()
-            os.symlink(work_proj, cdir / "projects")
+            self._symlink(work_proj, cdir / "projects", is_dir=True)
         pers_cli = self._seed_base_cli("personal")
 
         acc_w, org_w = "11111111-1111-1111-1111-111111111111", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -355,7 +407,7 @@ class ClaudiplyTestCase(unittest.TestCase):
 
         # Sync (work <-> work2) converts legacy symlink & syncs two-way without ping-pong
         shutil.rmtree(w2_desk.sdir)
-        os.symlink(w_desk.sdir, w2_desk.sdir)
+        self._symlink(w_desk.sdir, w2_desk.sdir, is_dir=True)
         r1 = self.run_cli("sync", "work", "work2", "--yes")
         self.assertFalse(w2_desk.sdir.is_symlink())
         self.assertTrue(w2_desk.sdir.is_dir())
@@ -368,10 +420,16 @@ class ClaudiplyTestCase(unittest.TestCase):
         work2_cli = self.tmp / ".claude-work2"
         for cdir in (work_cli, work2_cli):
             cdir.mkdir()
-            for item in ("plugins", "projects", "settings.json", "skills", "history.jsonl"):
-                os.symlink(base_cli / item, cdir / item)
+            for item, is_d in (
+                ("plugins", True),
+                ("projects", True),
+                ("settings.json", False),
+                ("skills", True),
+                ("history.jsonl", False),
+            ):
+                self._symlink(base_cli / item, cdir / item, is_dir=is_d)
             # Optional CLAUDE.md symlink to nonexistent base CLAUDE.md should NOT trigger an error
-            os.symlink(base_cli / "CLAUDE.md", cdir / "CLAUDE.md")
+            self._symlink(base_cli / "CLAUDE.md", cdir / "CLAUDE.md", is_dir=False)
 
         acc_w, org = "11111111-1111-1111-1111-111111111111", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
         acc_w2 = "22222222-2222-2222-2222-222222222222"
@@ -405,9 +463,12 @@ class ClaudiplyTestCase(unittest.TestCase):
 
         # Introduce symlinked Desktop session dir (ENOTDIR trap) + broken skills link
         shutil.rmtree(w2_desk.sdir)
-        os.symlink(w_desk.sdir, w2_desk.sdir)
-        (work2_cli / "skills").unlink()
-        os.symlink(self.tmp / "does-not-exist", work2_cli / "skills")
+        self._symlink(w_desk.sdir, w2_desk.sdir, is_dir=True)
+        if (work2_cli / "skills").is_symlink():
+            (work2_cli / "skills").unlink()
+        else:
+            os.rmdir(work2_cli / "skills")
+        self._symlink(self.tmp / "does-not-exist", work2_cli / "skills", is_dir=True)
 
         doc2 = self.run_cli("doctor", "--json", check=False)
         self.assertEqual(doc2.returncode, 1)
@@ -419,7 +480,7 @@ class ClaudiplyTestCase(unittest.TestCase):
         base_cli = self._seed_base_cli("default")
         work_cli = self.tmp / ".claude-work"
         work_cli.mkdir()
-        os.symlink(base_cli / "projects", work_cli / "projects")
+        self._symlink(base_cli / "projects", work_cli / "projects", is_dir=True)
         personal_cli = self._seed_base_cli("personal")
 
         acc_w, org_w = "11111111-1111-1111-1111-111111111111", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -450,7 +511,7 @@ class ClaudiplyTestCase(unittest.TestCase):
         repo_dir = self.tmp / "repos" / "webapp"
         wt_dir = repo_dir / ".claude" / "worktrees" / "bridge-cse_01ABCDEF"
         wt_dir.mkdir(parents=True)
-        slug_base = "-" + str(repo_dir).strip("/").replace("/", "-")
+        slug_base = re.sub(r"[^A-Za-z0-9-]", "-", str(repo_dir))
         slug_wt = f"{slug_base}--claude-worktrees-bridge-cse-01ABCDEF"
 
         bp_main = base_cli / "projects" / slug_base / "bridge-pointer.json"
@@ -539,6 +600,7 @@ class ClaudiplyTestCase(unittest.TestCase):
         self.assertIn("claude remote-control --continue", cont.stdout)
         self.assertIn(">4h old", cont.stdout)
 
+    @unittest.skipIf(os.name == "nt", "POSIX PTY interactive bridge test")
     def test_bridge_interactive_tui(self) -> None:
         import pty
         import select
@@ -546,7 +608,7 @@ class ClaudiplyTestCase(unittest.TestCase):
         base_cli = self._seed_base_cli("default")
         repo_dir = self.tmp / "repos" / "app"
         repo_dir.mkdir(parents=True)
-        slug = "-" + str(repo_dir).strip("/").replace("/", "-")
+        slug = re.sub(r"[^A-Za-z0-9-]", "-", str(repo_dir))
         bp = base_cli / "projects" / slug / "bridge-pointer.json"
         bp.parent.mkdir(parents=True)
         bp.write_text(
@@ -573,7 +635,7 @@ class ClaudiplyTestCase(unittest.TestCase):
         ]
         master, slave = pty.openpty()
         proc = subprocess.Popen(
-            ["python3", str(CLI_PATH), "--desk-root", str(self.desk_root), "bridge"],
+            [sys.executable, str(CLI_PATH), "--desk-root", str(self.desk_root), "bridge"],
             stdin=slave, stdout=slave, stderr=slave, env=self.env, close_fds=True,
         )
         os.close(slave)
@@ -1012,10 +1074,6 @@ class ClaudiplyTestCase(unittest.TestCase):
             self.assertTrue((work2.sdir / f"{sid}.json").is_file())
 
     def test_tui_state_and_live_curses_smoke(self) -> None:
-        import pty
-        import select
-        import sys as _sys
-
         acc_w = "11111111-1111-1111-1111-111111111111"
         org_w = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
         base_cli = self._seed_base_cli("default")
@@ -1042,13 +1100,11 @@ class ClaudiplyTestCase(unittest.TestCase):
 
         # 1. Headless TuiState verification
         src_dir = str(REPO_ROOT / "src")
-        if src_dir not in _sys.path:
-            _sys.path.insert(0, src_dir)
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
         from claudiply import tui as tui_mod
 
-        old_home = os.environ.get("HOME")
-        os.environ["HOME"] = str(self.tmp)
-        try:
+        with self._override_home():
             st = tui_mod.TuiState(desk_root=self.desk_root)
             self.assertGreaterEqual(len(st.tabs), 4)  # Profiles, Desk:work, CLI, RC
             # Default tab is Profiles
@@ -1073,45 +1129,45 @@ class ClaudiplyTestCase(unittest.TestCase):
             insp_txt = "\n".join(t for t, _ in st.inspector_lines())
             self.assertIn("TUI Root", insp_txt)
             self.assertIn("TUI Child", insp_txt)
-        finally:
-            if old_home is not None:
-                os.environ["HOME"] = old_home
 
-        # 2. Live PTY curses smoke test: open TUI, switch tab, open help '?', close, quit 'q'
-        master, slave = pty.openpty()
-        env = {**self.env, "TERM": "xterm-256color", "LINES": "30", "COLUMNS": "110"}
-        proc = subprocess.Popen(
-            ["python3", str(CLI_PATH), "--desk-root", str(self.desk_root), "tui"],
-            stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
-        )
-        os.close(slave)
-        time.sleep(0.35)
-        for key in (b"\t", b"?", b"q", b"q"):
-            os.write(master, key)
-            time.sleep(0.12)
-        out = b""
-        deadline = time.time() + 4.0
-        while time.time() < deadline:
-            r, _, _ = select.select([master], [], [], 0.1)
-            if r:
-                try:
-                    chunk = os.read(master, 4096)
-                    if not chunk:
+        # 2. Live PTY curses smoke test (POSIX): open TUI, switch tab, open help '?', close, quit 'q'
+        if os.name != "nt":
+            import pty
+            import select
+
+            master, slave = pty.openpty()
+            env = {**self.env, "TERM": "xterm-256color", "LINES": "30", "COLUMNS": "110"}
+            proc = subprocess.Popen(
+                [sys.executable, str(CLI_PATH), "--desk-root", str(self.desk_root), "tui"],
+                stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+            )
+            os.close(slave)
+            time.sleep(0.35)
+            for key in (b"\t", b"?", b"q", b"q"):
+                os.write(master, key)
+                time.sleep(0.12)
+            out = b""
+            deadline = time.time() + 4.0
+            while time.time() < deadline:
+                r, _, _ = select.select([master], [], [], 0.1)
+                if r:
+                    try:
+                        chunk = os.read(master, 4096)
+                        if not chunk:
+                            break
+                        out += chunk
+                    except OSError:
                         break
-                    out += chunk
-                except OSError:
+                elif proc.poll() is not None:
                     break
-            elif proc.poll() is not None:
-                break
-        os.close(master)
-        rc = proc.wait(timeout=5)
-        self.assertEqual(rc, 0, f"TUI exited with {rc}")
-        self.assertIn(b"claudiply", out)
-        self.assertIn(b"New Profile", out)
-        self.assertIn(b"NewProf", out)
+            os.close(master)
+            rc = proc.wait(timeout=5)
+            self.assertEqual(rc, 0, f"TUI exited with {rc}")
+            self.assertIn(b"claudiply", out)
+            self.assertIn(b"New Profile", out)
+            self.assertIn(b"NewProf", out)
 
     def test_web_ui_server_api_auth_and_end_to_end_actions(self) -> None:
-        import sys as _sys
         import threading
         import urllib.error
         import urllib.request
@@ -1152,169 +1208,167 @@ class ClaudiplyTestCase(unittest.TestCase):
             jf.write_text(json.dumps({"type": "user", "sessionId": cid, "cwd": str(repo1), "message": {"role": "user", "content": txt}}) + "\n", encoding="utf-8")
 
         src_dir = str(REPO_ROOT / "src")
-        if src_dir not in _sys.path:
-            _sys.path.insert(0, src_dir)
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        from claudiply import cli as cli_mod
         from claudiply import ui_server
 
-        old_home = os.environ.get("HOME")
-        os.environ["HOME"] = str(self.tmp)
-        srv, url, tok = ui_server.create_ui_server(desk_root=self.desk_root, host="127.0.0.1", port=0)
-        base_url = url.split("?")[0].rstrip("/")
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            # 1. Auth enforcement: GET / without token -> 403; GET /api/state without header -> 401
-            with self.assertRaises(urllib.error.HTTPError) as ctx403:
-                urllib.request.urlopen(f"{base_url}/")
-            self.assertEqual(ctx403.exception.code, 403)
-            ctx403.exception.close()
+        with self._override_home():
+            srv, url, tok = ui_server.create_ui_server(desk_root=self.desk_root, host="127.0.0.1", port=0)
+            base_url = url.split("?")[0].rstrip("/")
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. Auth enforcement: GET / without token -> 403; GET /api/state without header -> 401
+                with self.assertRaises(urllib.error.HTTPError) as ctx403:
+                    urllib.request.urlopen(f"{base_url}/")
+                self.assertEqual(ctx403.exception.code, 403)
+                ctx403.exception.close()
 
-            with self.assertRaises(urllib.error.HTTPError) as ctx401:
-                urllib.request.urlopen(f"{base_url}/api/state")
-            self.assertEqual(ctx401.exception.code, 401)
-            ctx401.exception.close()
+                with self.assertRaises(urllib.error.HTTPError) as ctx401:
+                    urllib.request.urlopen(f"{base_url}/api/state")
+                self.assertEqual(ctx401.exception.code, 401)
+                ctx401.exception.close()
 
-            # 2. Tokenized index serves HTML workbench with token injected
-            with urllib.request.urlopen(url) as resp:
-                html = resp.read().decode("utf-8")
-            self.assertIn("claudiply", html)
-            self.assertIn(tok, html)
-            self.assertIn('let VIEW = "profiles";', html)
+                # 2. Tokenized index serves HTML workbench with token injected
+                with urllib.request.urlopen(url) as resp:
+                    html = resp.read().decode("utf-8")
+                self.assertIn("claudiply", html)
+                self.assertIn(tok, html)
+                self.assertIn('let VIEW = "profiles";', html)
 
-            def _req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
-                data = json.dumps(body).encode("utf-8") if body is not None else None
-                req = urllib.request.Request(
-                    f"{base_url}{path}",
-                    data=data,
-                    method=method,
-                    headers={"X-Claudiply-Token": tok, "Content-Type": "application/json"},
-                )
-                try:
-                    with urllib.request.urlopen(req) as resp:
-                        return resp.status, json.loads(resp.read().decode("utf-8"))
-                except urllib.error.HTTPError as e:
-                    code = e.code
-                    payload = json.loads(e.read().decode("utf-8"))
-                    e.close()
-                    return code, payload
+                def _req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    req = urllib.request.Request(
+                        f"{base_url}{path}",
+                        data=data,
+                        method=method,
+                        headers={"X-Claudiply-Token": tok, "Content-Type": "application/json"},
+                    )
+                    try:
+                        with urllib.request.urlopen(req) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as e:
+                        code = e.code
+                        payload = json.loads(e.read().decode("utf-8"))
+                        e.close()
+                        return code, payload
 
-            # 3. GET /api/state exposes Desktop trees, CLI sessions, repos, and doctor
-            st_code, st_data = _req("GET", "/api/state")
-            self.assertEqual(st_code, 200)
-            self.assertIn("work", st_data["desktopTrees"])
-            self.assertEqual(len(st_data["desktopTrees"]["work"]["nodes"]), 2)
-            self.assertTrue(any(c["cliSessionId"] == solo_cli_id for c in st_data["cliSessions"]))
+                # 3. GET /api/state exposes Desktop trees, CLI sessions, repos, and doctor
+                st_code, st_data = _req("GET", "/api/state")
+                self.assertEqual(st_code, 200)
+                self.assertIn("work", st_data["desktopTrees"])
+                self.assertEqual(len(st_data["desktopTrees"]["work"]["nodes"]), 2)
+                self.assertTrue(any(c["cliSessionId"] == solo_cli_id for c in st_data["cliSessions"]))
 
-            # 4. Plan + Execute subtree Copy (work -> work2) with parent-child ID remapping
-            tr_body = {
-                "action": "transfer", "mode": "copy", "srcKind": "desktop",
-                "srcProfile": "work", "sessionIds": [p_sid], "withChildren": True,
-                "dstProfile": "work2", "dstKind": "desktop",
-            }
-            c_plan, d_plan = _req("POST", "/api/plan", tr_body)
-            self.assertEqual(c_plan, 200)
-            self.assertEqual(d_plan["count"], 2)
-            c_exec, d_exec = _req("POST", "/api/execute", tr_body)
-            self.assertEqual(c_exec, 200)
-            self.assertTrue(d_exec["ok"])
-            w2_docs = {json.loads(p.read_text(encoding="utf-8"))["title"]: json.loads(p.read_text(encoding="utf-8")) for p in work2.sdir.glob("local_*.json")}
-            self.assertEqual(w2_docs["Web Child"]["spawnedFrom"]["sessionId"], w2_docs["Web Parent"]["sessionId"])
+                # 4. Plan + Execute subtree Copy (work -> work2) with parent-child ID remapping
+                tr_body = {
+                    "action": "transfer", "mode": "copy", "srcKind": "desktop",
+                    "srcProfile": "work", "sessionIds": [p_sid], "withChildren": True,
+                    "dstProfile": "work2", "dstKind": "desktop",
+                }
+                c_plan, d_plan = _req("POST", "/api/plan", tr_body)
+                self.assertEqual(c_plan, 200)
+                self.assertEqual(d_plan["count"], 2)
+                c_exec, d_exec = _req("POST", "/api/execute", tr_body)
+                self.assertEqual(c_exec, 200)
+                self.assertTrue(d_exec["ok"])
+                w2_docs = {json.loads(p.read_text(encoding="utf-8"))["title"]: json.loads(p.read_text(encoding="utf-8")) for p in work2.sdir.glob("local_*.json")}
+                self.assertEqual(w2_docs["Web Child"]["spawnedFrom"]["sessionId"], w2_docs["Web Parent"]["sessionId"])
 
-            # 5. CLI -> Desktop import via Web API
-            c_imp, d_imp = _req("POST", "/api/execute", {
-                "action": "transfer", "mode": "move", "importMode": "link",
-                "srcKind": "cli", "srcProfile": "default", "sessionIds": [solo_cli_id],
-                "dstProfile": "work2", "dstKind": "desktop",
-            })
-            self.assertEqual(c_imp, 200)
-            self.assertTrue(d_imp["ok"])
-            self.assertEqual(len(list(work2.sdir.glob("local_*.json"))), 3)
+                # 5. CLI -> Desktop import via Web API
+                c_imp, d_imp = _req("POST", "/api/execute", {
+                    "action": "transfer", "mode": "move", "importMode": "link",
+                    "srcKind": "cli", "srcProfile": "default", "sessionIds": [solo_cli_id],
+                    "dstProfile": "work2", "dstKind": "desktop",
+                })
+                self.assertEqual(c_imp, 200)
+                self.assertTrue(d_imp["ok"])
+                self.assertEqual(len(list(work2.sdir.glob("local_*.json"))), 3)
 
-            # 6. Subtree Relocate CWD via Web API
-            c_rel, d_rel = _req("POST", "/api/execute", {
-                "action": "relocate", "srcKind": "desktop", "srcProfile": "work",
-                "sessionIds": [p_sid], "withChildren": True, "newDir": str(repo2),
-            })
-            self.assertEqual(c_rel, 200)
-            self.assertTrue((base_cli / "projects" / slug2 / f"{p_cli}.jsonl").is_file())
-            self.assertTrue((base_cli / "projects" / slug2 / f"{c_cli}.jsonl").is_file())
+                # 6. Subtree Relocate CWD via Web API
+                c_rel, d_rel = _req("POST", "/api/execute", {
+                    "action": "relocate", "srcKind": "desktop", "srcProfile": "work",
+                    "sessionIds": [p_sid], "withChildren": True, "newDir": str(repo2),
+                })
+                self.assertEqual(c_rel, 200)
+                self.assertTrue((base_cli / "projects" / slug2 / f"{p_cli}.jsonl").is_file())
+                self.assertTrue((base_cli / "projects" / slug2 / f"{c_cli}.jsonl").is_file())
 
-            # 7. Reparent cycle rejected (400), detach succeeds (200)
-            c_cyc, d_cyc = _req("POST", "/api/execute", {
-                "action": "reparent", "profile": "work", "childId": p_sid, "newParentId": c_sid,
-            })
-            self.assertEqual(c_cyc, 400)
-            self.assertFalse(d_cyc["ok"])
+                # 7. Reparent cycle rejected (400), detach succeeds (200)
+                c_cyc, d_cyc = _req("POST", "/api/execute", {
+                    "action": "reparent", "profile": "work", "childId": p_sid, "newParentId": c_sid,
+                })
+                self.assertEqual(c_cyc, 400)
+                self.assertFalse(d_cyc["ok"])
 
-            c_det, d_det = _req("POST", "/api/execute", {
-                "action": "reparent", "profile": "work", "childId": c_sid, "newParentId": None,
-            })
-            self.assertEqual(c_det, 200)
-            self.assertNotIn("spawnedFrom", json.loads((work.sdir / f"{c_sid}.json").read_text(encoding="utf-8")))
+                c_det, d_det = _req("POST", "/api/execute", {
+                    "action": "reparent", "profile": "work", "childId": c_sid, "newParentId": None,
+                })
+                self.assertEqual(c_det, 200)
+                self.assertNotIn("spawnedFrom", json.loads((work.sdir / f"{c_sid}.json").read_text(encoding="utf-8")))
 
-            # 8. Profile lifecycle via Web API: new-profile (standalone) -> link-profile -> unlink -> remove-profile
-            (base_cli / "projects" / "precious.txt").write_text("safe", encoding="utf-8")
-            c_np, d_np = _req("POST", "/api/execute", {
-                "action": "new-profile",
-                "name": "webprof",
-                "standalone": True,
-                "cliOnly": False,
-                "binDir": str(self.bin_dir),
-            })
-            self.assertEqual(c_np, 200, f"new-profile failed: {d_np}")
-            self.assertTrue((self.tmp / ".claude-webprof").is_dir())
-            self.assertFalse((self.tmp / ".claude-webprof" / "projects").is_symlink())
-            self.assertTrue((self.bin_dir / "claude-webprof").is_file())
-            self.assertTrue((self.bin_dir / "claude-desk-webprof").is_file())
+                # 8. Profile lifecycle via Web API: new-profile (standalone) -> link-profile -> unlink -> remove-profile
+                (base_cli / "projects" / "precious.txt").write_text("safe", encoding="utf-8")
+                c_np, d_np = _req("POST", "/api/execute", {
+                    "action": "new-profile",
+                    "name": "webprof",
+                    "standalone": True,
+                    "cliOnly": False,
+                    "binDir": str(self.bin_dir),
+                })
+                self.assertEqual(c_np, 200, f"new-profile failed: {d_np}")
+                self.assertTrue((self.tmp / ".claude-webprof").is_dir())
+                self.assertFalse(cli_mod.is_dir_link(self.tmp / ".claude-webprof" / "projects"))
+                self.assertTrue((self.bin_dir / "claude-webprof").is_file())
+                self.assertTrue((self.bin_dir / "claude-desk-webprof").is_file())
 
-            # Link standalone profile onto default via Web API
-            c_lk, d_lk = _req("POST", "/api/execute", {
-                "action": "link-profile",
-                "profile": "webprof",
-                "baseProfile": "default",
-                "binDir": str(self.bin_dir),
-                "force": True,
-            })
-            self.assertEqual(c_lk, 200, f"link-profile failed: {d_lk}")
-            self.assertTrue((self.tmp / ".claude-webprof" / "projects").is_symlink())
+                # Link standalone profile onto default via Web API
+                c_lk, d_lk = _req("POST", "/api/execute", {
+                    "action": "link-profile",
+                    "profile": "webprof",
+                    "baseProfile": "default",
+                    "binDir": str(self.bin_dir),
+                    "force": True,
+                })
+                self.assertEqual(c_lk, 200, f"link-profile failed: {d_lk}")
+                self.assertTrue(cli_mod.is_dir_link(self.tmp / ".claude-webprof" / "projects"))
 
-            # Verify /api/state exposes link matrix & linkedBase
-            st_c2, st_d2 = _req("GET", "/api/state")
-            self.assertEqual(st_c2, 200)
-            wp_state = next(p for p in st_d2["profiles"] if p["name"] == "webprof")
-            self.assertEqual(wp_state["linkedBase"], "default")
-            self.assertTrue(any(x["item"] == "projects" and x["state"] == "linked" for x in wp_state["links"]))
+                # Verify /api/state exposes link matrix & linkedBase
+                st_c2, st_d2 = _req("GET", "/api/state")
+                self.assertEqual(st_c2, 200)
+                wp_state = next(p for p in st_d2["profiles"] if p["name"] == "webprof")
+                self.assertEqual(wp_state["linkedBase"], "default")
+                self.assertTrue(any(x["item"] == "projects" and x["state"] == "linked" for x in wp_state["links"]))
 
-            # Unlink back to standalone
-            c_ul, d_ul = _req("POST", "/api/execute", {
-                "action": "link-profile",
-                "profile": "webprof",
-                "unlink": True,
-                "copyData": False,
-                "binDir": str(self.bin_dir),
-            })
-            self.assertEqual(c_ul, 200, f"unlink failed: {d_ul}")
-            self.assertFalse((self.tmp / ".claude-webprof" / "projects").is_symlink())
+                # Unlink back to standalone
+                c_ul, d_ul = _req("POST", "/api/execute", {
+                    "action": "link-profile",
+                    "profile": "webprof",
+                    "unlink": True,
+                    "copyData": False,
+                    "binDir": str(self.bin_dir),
+                })
+                self.assertEqual(c_ul, 200, f"unlink failed: {d_ul}")
+                self.assertFalse(cli_mod.is_dir_link(self.tmp / ".claude-webprof" / "projects"))
 
-            # Refuses removing default profile
-            c_rmdef, d_rmdef = _req("POST", "/api/execute", {"action": "remove-profile", "name": "default"})
-            self.assertEqual(c_rmdef, 400)
-            self.assertFalse(d_rmdef["ok"])
+                # Refuses removing default profile
+                c_rmdef, d_rmdef = _req("POST", "/api/execute", {"action": "remove-profile", "name": "default"})
+                self.assertEqual(c_rmdef, 400)
+                self.assertFalse(d_rmdef["ok"])
 
-            # Safely removes secondary profile without touching base projects/
-            c_rm, d_rm = _req("POST", "/api/execute", {
-                "action": "remove-profile",
-                "name": "webprof",
-                "binDir": str(self.bin_dir),
-            })
-            self.assertEqual(c_rm, 200, f"remove-profile failed: {d_rm}")
-            self.assertFalse((self.tmp / ".claude-webprof").exists())
-            self.assertEqual((base_cli / "projects" / "precious.txt").read_text(encoding="utf-8"), "safe")
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            if old_home is not None:
-                os.environ["HOME"] = old_home
+                # Safely removes secondary profile without touching base projects/
+                c_rm, d_rm = _req("POST", "/api/execute", {
+                    "action": "remove-profile",
+                    "name": "webprof",
+                    "binDir": str(self.bin_dir),
+                })
+                self.assertEqual(c_rm, 200, f"remove-profile failed: {d_rm}")
+                self.assertFalse((self.tmp / ".claude-webprof").exists())
+                self.assertEqual((base_cli / "projects" / "precious.txt").read_text(encoding="utf-8"), "safe")
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 class Tuple_Desk:

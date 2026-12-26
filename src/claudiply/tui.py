@@ -1690,8 +1690,7 @@ def run_tui(
         if not claude_bin:
             raise SystemExit("error: 'claude' executable not found on PATH.")
         env = {**os.environ, **env_ov}
-        os.chdir(cwd)
-        os.execvpe(claude_bin, [claude_bin, *argv[1:]], env)
+        return core.exec_replace(claude_bin, argv, env, cwd)
     if kind == "ui":
         mod = core._import_sibling_module("ui_server")
         return int(mod.run_ui_server(desk_root=desk_root, host="127.0.0.1", port=0, open_browser=True))

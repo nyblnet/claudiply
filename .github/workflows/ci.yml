@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.9"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.13"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check Web UI embedded JavaScript syntax
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        run: |
+          python - <<'PY'
+          import pathlib, re, subprocess, tempfile
+          html = pathlib.Path("src/claudiply/ui_app.html").read_text(encoding="utf-8")
+          js = re.search(r"<script>(.*)</script>", html, re.S).group(1)
+          with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False) as f:
+              f.write(js)
+              name = f.name
+          subprocess.run(["node", "--check", name], check=True)
+          print("Web UI JS syntax OK")
+          PY
+
+  package-smoke:
+    name: Build Wheel, Sdist & Zipapp Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+
+      - name: Install wheel in isolated venv and smoke-test CLI + UI loader
+        run: |
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install dist/claudiply-*.whl
+          /tmp/smoke-venv/bin/claudiply --version
+          /tmp/smoke-venv/bin/claudiply --help > /dev/null
+          /tmp/smoke-venv/bin/python -c "from claudiply import ui_server; assert '<html' in ui_server._load_ui_html().lower()"
+
+      - name: Build single-file claudiply.pyz zipapp and smoke-test
+        run: |
+          mkdir -p /tmp/pyz-stage
+          cp -r src/claudiply /tmp/pyz-stage/claudiply
+          python -m zipapp /tmp/pyz-stage -o dist/claudiply.pyz -m "claudiply.cli:main" -p "/usr/bin/env python3"
+          chmod +x dist/claudiply.pyz
+          ./dist/claudiply.pyz --version
+          PYTHONPATH=dist/claudiply.pyz python -c "from claudiply import ui_server; assert '<html' in ui_server._load_ui_html().lower()"

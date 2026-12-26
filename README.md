@@ -25,15 +25,43 @@ Running more than one Claude account—or moving work between Claude Code CLI, C
 
 ## Install
 
+### macOS, Linux & Windows (`uv` or `pipx` — recommended)
+
 ```sh
-# With uv (recommended — installs a standalone `claudiply` command on macOS, Linux, and Windows)
+# With uv (works on macOS, Linux, and Windows — creates a standalone `claudiply` command)
 uv tool install git+https://github.com/nyblnet/claudiply
 
-# Or with pipx
+# Or try without installing first
+uvx --from git+https://github.com/nyblnet/claudiply claudiply ui
+
+# Or with pipx (avoids Linux PEP 668 system-Python blocks)
 pipx install git+https://github.com/nyblnet/claudiply
 ```
 
-To install from a local clone:
+### Linux / macOS with Nix
+
+```sh
+# Run directly without installing
+nix run github:nyblnet/claudiply -- ui
+
+# Or install into your profile
+nix profile install github:nyblnet/claudiply
+```
+
+### Single-file zipapp (`claudiply.pyz`)
+
+Every GitHub Release attaches a zero-dependency `claudiply.pyz` executable that runs on any macOS, Linux, or Windows machine with Python 3.9+:
+
+```sh
+python3 claudiply.pyz ui
+```
+
+### Windows notes
+
+- **Web Workbench (`claudiply ui`)** and all CLI workflows work natively on Windows with zero dependencies (using NTFS directory junctions for shared folders, hardlink fallback if Developer Mode is off, and dual `.cmd` + Git Bash launchers).
+- **Full-screen TUI (`claudiply tui`)** uses Python's `curses` module, which is built in on macOS, Linux, and WSL2; on native Windows, install the optional `tui-win` extra (`uv tool install "git+https://github.com/nyblnet/claudiply[tui-win]"`) or use `claudiply ui` / the interactive wizard.
+
+### From a local clone
 
 ```sh
 git clone https://github.com/nyblnet/claudiply.git

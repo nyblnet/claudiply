@@ -28,6 +28,7 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -41,7 +42,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 ACCOUNT_STRIP_KEYS_SAME_ORG = (
     "bridgeSessionIds",
     "remoteMcpServersConfig",
@@ -55,6 +56,16 @@ ACCOUNT_STRIP_KEYS_DIFF_ORG = ACCOUNT_STRIP_KEYS_SAME_ORG + (
 # ---------------------------------------------------------------------------
 # Terminal styling & formatting helpers
 # ---------------------------------------------------------------------------
+
+def exec_replace(exe: str, argv: Sequence[str], env: Dict[str, str], cwd: str) -> int:
+    """Launch an interactive child command, replacing the process on POSIX and running cleanly on Windows."""
+    if sys.platform == "win32":
+        res = subprocess.run([exe, *argv[1:]], cwd=cwd, env=env)
+        return int(res.returncode)
+    os.chdir(cwd)
+    os.execvpe(exe, [exe, *argv[1:]], env)
+    return 0  # unreachable on POSIX
+
 
 def _init_console_utf8_and_ansi() -> bool:
     """Configure UTF-8 output and detect ANSI color support across macOS, Linux, and Windows."""
@@ -3871,9 +3882,7 @@ def cmd_resume(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int
             print("Cancelled.")
             return 0
         env = {**os.environ, **env_ov}
-        os.chdir(cwd)
-        os.execvpe(claude_bin, [claude_bin, *argv[1:]], env)
-        return 0
+        return exec_replace(claude_bin, argv, env, cwd)
 
     if tmux_sess is not None:
         if os_name == "windows":
@@ -4567,13 +4576,22 @@ def is_dir_link(path: Path) -> bool:
             return bool(os.path.isjunction(path))
         except OSError:
             return False
+    if sys.platform == "win32":
+        # Fallback for Windows NTFS junctions on Python 3.9-3.11 (before os.path.isjunction)
+        try:
+            st = os.lstat(path)
+            reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            attrs = getattr(st, "st_file_attributes", 0)
+            return bool(attrs & reparse) and stat.S_ISDIR(st.st_mode)
+        except OSError:
+            return False
     return False
 
 
 def remove_dir_link(path: Path) -> None:
     if path.is_symlink():
         path.unlink()
-    elif hasattr(os.path, "isjunction") and os.path.isjunction(path):
+    elif is_dir_link(path):
         os.rmdir(path)
     else:
         raise RuntimeError(f"refusing to unlink non-link path: {path}")
@@ -6909,9 +6927,7 @@ def cmd_bridge_reattach(args: argparse.Namespace) -> int:
             print("Cancelled.")
             return 0
         env = {**os.environ, **env_ov}
-        os.chdir(eff_p.cwd)
-        os.execvpe(claude_bin, [claude_bin, *argv[1:]], env)
-        return 0  # unreachable on POSIX
+        return exec_replace(claude_bin, argv, env, eff_p.cwd)
 
     if args.tmux is not None:
         if os_name == "windows":
@@ -7727,6 +7743,8 @@ def run_doctor_checks(
                     cand = bdir / fn
                     if cand.is_file():
                         txt = cand.read_text(encoding="utf-8", errors="ignore")
+                        if fn == wrapper and (bdir / f"{wrapper}.cmd").is_file() and f"{wrapper}.cmd" in txt:
+                            continue  # Git Bash shim delegating to .cmd wrapper (checked below)
                         if "CLAUDE_CONFIG_DIR" not in txt:
                             suggested = _resolve_desktop_config_dir(home / f".claude-{p.name}")
                             add(
@@ -7760,11 +7778,14 @@ def run_doctor_checks(
     for pname, cdir in sorted(cli_dirs.items()):
         for item, _ in SHARED_CLI_ITEMS:
             entry = cdir / item
-            if entry.is_symlink() and not entry.exists():
+            if (entry.is_symlink() or is_dir_link(entry)) and not entry.exists():
                 if item == "CLAUDE.md":
                     continue  # optional file; valid if base doesn't have global CLAUDE.md yet
                 broken_found = True
-                target = os.readlink(entry)
+                try:
+                    target = os.readlink(entry)
+                except OSError:
+                    target = os.path.realpath(entry)
                 add(
                     "error",
                     "broken-cli-link",

@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+  build:
+    name: Build distribution artifacts
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches pyproject.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python - <<'PY'
+          import os, re, pathlib
+          tag_ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          toml_txt = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"([^"]+)"', toml_txt, re.M)
+          assert m and m.group(1) == tag_ver, f"Tag {tag_ver} != pyproject.toml {m.group(1) if m else None}"
+          print(f"Verified version {tag_ver}")
+          PY
+
+      - name: Build wheel, sdist, and single-file zipapp
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+          mkdir -p /tmp/pyz-stage
+          cp -r src/claudiply /tmp/pyz-stage/claudiply
+          python -m zipapp /tmp/pyz-stage -o dist/claudiply.pyz -m "claudiply.cli:main" -p "/usr/bin/env python3"
+          chmod +x dist/claudiply.pyz
+          ./dist/claudiply.pyz --version
+          (cd dist && sha256sum claudiply-*.whl claudiply-*.tar.gz claudiply.pyz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+
+  github-release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/claudiply-*.whl
+            dist/claudiply-*.tar.gz
+            dist/claudiply.pyz
+            dist/SHA256SUMS.txt
+
+  pypi-publish:
+    name: Publish to PyPI (Trusted Publishing)
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/claudiply
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+
+      - name: Keep only sdist and wheel for PyPI upload
+        run: rm -f dist/claudiply.pyz dist/SHA256SUMS.txt
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  homebrew-tap:
+    name: Update Homebrew Tap (optional)
+    needs: [build, github-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+
+      - name: Update nyblnet/homebrew-tap Formula/claudiply.rb
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap update."
+            exit 0
+          fi
+          VER="${TAG#v}"
+          TARBALL="dist/claudiply-${VER}.tar.gz"
+          SHA=$(sha256sum "$TARBALL" | awk '{print $1}')
+          URL="https://github.com/nyblnet/claudiply/releases/download/${TAG}/claudiply-${VER}.tar.gz"
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/nyblnet/homebrew-tap.git" /tmp/tap
+          mkdir -p /tmp/tap/Formula
+          URL="$URL" SHA="$SHA" VER="$VER" python - <<'PY'
+          import os, pathlib, textwrap
+          formula = textwrap.dedent(f"""\
+              class Claudiply < Formula
+                include Language::Python::Virtualenv
+
+                desc "Multiply Claude Code CLI & Desktop profiles and manage session trees"
+                homepage "https://github.com/nyblnet/claudiply"
+                url "{os.environ['URL']}"
+                sha256 "{os.environ['SHA']}"
+                license "MIT"
+
+                depends_on "python@3.12"
+
+                def install
+                  virtualenv_install_with_resources
+                end
+
+                test do
+                  assert_match "claudiply {os.environ['VER']}", shell_output("#{{bin}}/claudiply --version")
+                end
+              end
+          """)
+          pathlib.Path("/tmp/tap/Formula/claudiply.rb").write_text(formula, encoding="utf-8")
+          PY
+          cd /tmp/tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/claudiply.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date."
+          else
+            git commit -m "claudiply ${VER}"
+            git push origin HEAD
+          fi
