@@ -292,6 +292,24 @@ def build_ui_state(
             "reattachCommand": "",
         })
 
+    # Reconstructable lost/corrupt bridge pointers from .jsonl / Desktop / backups
+    recon_items = core.discover_reconstructable_bridges(desk_profiles=desk_profiles)
+    recon_out = [
+        {
+            "slug": r.slug,
+            "repo": r.repo_label,
+            "cwd": r.cwd,
+            "shortCwd": core.short_path(r.cwd) if r.cwd else "",
+            "profile": r.profile_name,
+            "sourceHint": r.source_hint,
+            "sessionId": str(r.payload.get("sessionId") or ""),
+            "environmentId": str(r.payload.get("environmentId") or ""),
+            "isWorktree": r.is_worktree,
+            "warnings": r.warnings,
+        }
+        for r in recon_items
+    ]
+
     # Doctor checks
     doc = core.run_doctor_checks(desk_profiles, desk_root=desk_root)
     doc_errs = sum(1 for r in doc if r["level"] == "error")
@@ -302,10 +320,15 @@ def build_ui_state(
     return {
         "version": core.__version__,
         "os": os_name,
+        "capabilities": {
+            "tmux": bool(os_name != "windows" and core.shutil.which("tmux")),
+            "claude": bool(core.shutil.which("claude")),
+        },
         "profiles": profiles_out,
         "desktopTrees": desktop_trees,
         "cliSessions": cli_out,
         "bridges": bridges_out,
+        "reconstructableBridges": recon_out,
         "repos": repos_sorted,
         "doctor": {"checks": doc, "errors": doc_errs, "warnings": doc_warns},
     }
@@ -632,6 +655,68 @@ def handle_action(
                 "details": out_lines[:30],
                 "warnings": [],
                 "count": 1,
+            }
+
+        # 5b. Assemble Remote Control server fleet (resume --remote-control + reconstruct + optional spawn listener)
+        if action == "bridge-assemble":
+            lmode = str(body.get("launchMode") or "commands")
+            if lmode not in ("commands", "tmux", "bg"):
+                return {"ok": False, "error": f"Unsupported Web UI launchMode: {lmode}"}
+            plan = core.build_assemble_plan(
+                desk_profiles=desk_profiles,
+                session_queries=[str(x) for x in (body.get("sessionIds") or []) if x],
+                from_profile=body.get("fromProfile") or None,
+                as_profile=body.get("asProfile") or None,
+                transfer_mode=str(body.get("transferMode") or "copy"),
+                repo_filter=str(body.get("repo") or ""),
+                cli_only_search=bool(body.get("cliOnly", False)),
+                with_children=bool(body.get("withChildren", False)),
+                reconstruct=bool(body.get("reconstruct", False)),
+                reattach=bool(body.get("reattach", False)),
+                with_listener=bool(body.get("withListener", False)),
+                spawn_mode=str(body.get("spawn") or "worktree"),
+                capacity=int(body.get("capacity") or 32),
+                listener_dir=body.get("listenerDir") or None,
+                permission_mode=body.get("permissionMode") or None,
+                name_prefix=body.get("namePrefix") or None,
+                allow_account_switch=bool(body.get("allowAccountSwitch", False)),
+                launch_mode=lmode,
+                tmux_session=str(body.get("tmuxSession") or "claudiply-rc"),
+            )
+            details = []
+            for rp in plan.reconstruct_plans:
+                details.append(f"create bridge-pointer.json for {rp.repo_label} ({rp.source_hint}) -> {core.short_path(str(rp.path))}")
+            for u in plan.units:
+                if u.needs_transfer:
+                    details.append(f"{u.transfer_mode} transcript {u.src_profile} -> {u.target_profile}: {u.title} ({u.new_cli_session_id[:8]}.jsonl)")
+                details.append(f"launch [{u.kind}] {u.title} ({u.target_profile})")
+                details.append(f"  {u.command}")
+            summary = f"ASSEMBLE Remote Control fleet ({len(plan.units)} unit(s), mode={plan.launch_mode})"
+            if execute:
+                res = core.execute_assemble_plan(plan, force=force)
+                note_msg = " · ".join(res.get("notes") or []) or f"Completed: {summary}"
+                return {
+                    "ok": True,
+                    "summary": summary,
+                    "message": note_msg,
+                    "details": details,
+                    "warnings": plan.warnings,
+                    "script": plan.script_text,
+                    "commands": [u.command for u in plan.units],
+                    "reconstructed": res.get("reconstructed", []),
+                    "transferred": res.get("transferred", []),
+                    "launched": res.get("launched", []),
+                    "notes": res.get("notes", []),
+                    "count": len(plan.units),
+                }
+            return {
+                "ok": True,
+                "summary": summary,
+                "details": details,
+                "warnings": plan.warnings,
+                "script": plan.script_text,
+                "commands": [u.command for u in plan.units],
+                "count": len(plan.units),
             }
 
         # 6. Create new profile (CLI + Desktop or CLI-only, mapped or standalone)

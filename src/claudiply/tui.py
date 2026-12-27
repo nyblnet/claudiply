@@ -957,12 +957,12 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
             )
         elif tab_k == "bridge":
             keys_line = (
-                " ↑↓ Nav · f Repair/Reset · N NewProf · P Profiles · Tab View · d Doctor · w WebUI · ? Help · q Quit"
+                " ↑↓ Nav · b Assemble RC · f Repair/Reset · N NewProf · P Profiles · Tab View · d Doctor · w WebUI · ? Help · q Quit"
             )
         else:
             keys_line = (
-                " ↑↓ Nav · Tab View · N NewProf · P Profiles · Space Sel · m Move · c Copy · l Reloc · "
-                "i Imp · g Res · p Reparent · y Sync · ? Help · q Quit"
+                " ↑↓ Nav · Tab View · N NewProf · Space Sel · m Move · c Copy · l Reloc · "
+                "b AssembleRC · g Res · p Reparent · y Sync · ? Help · q Quit"
             )
         _safe_addnstr(stdscr, h - 1, 0, keys_line, w, curses.A_DIM)
         stdscr.refresh()
@@ -1067,6 +1067,7 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
                     "  l                Relocate working directory (CWD) of session(s) / subtree",
                     "  i                Import CLI session(s) into a Claude Desktop profile",
                     "  g                Resume Desktop or CLI session in Claude Code CLI",
+                    "  b                Assemble session(s) / subtree / listener into Remote Control (`bridge assemble`)",
                     "  p                Reparent a Desktop session under a new parent or detach to root",
                     "  P                Jump straight to the Profiles tab (manage families & links)",
                     "  n / N            Create a new Claude profile (CLI + Desktop or CLI-only, mapped or standalone)",
@@ -1397,11 +1398,114 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
                 continue
             if _modal_confirm(stdscr, "Confirm Two-Way Sync", [f"Two-way sync Desktop sessions between {p_a.name} and {p_b.name}?"], pairs):
                 try:
-                    a2b, b2a = core._sync_sessions_once(p_a, p_b, dry_run=state.dry_run)
+                    a2b, b2a, _ = core._sync_sessions_once(p_a, p_b, dry_run=state.dry_run)
                     state.reload()
-                    state.status_msg = f"Synced {p_a.name} <-> {p_b.name} ({a2b} / {b2a} updated)."
+                    state.status_msg = f"Synced {p_a.name} <-> {p_b.name} ({len(a2b)} / {len(b2a)} updated)."
                 except Exception as exc:
                     _modal_info(stdscr, "Sync Error", [str(exc)], pairs)
+
+        # --- Assemble Remote Control Server Fleet ('b') ---
+        elif ch == ord("b"):
+            tab_k, _, prof_name = state.current_tab()
+            r = state.current_row()
+            sess_ids: List[str] = []
+            from_p: Optional[str] = prof_name
+            cli_only = False
+            cwd_hint: Optional[str] = None
+            reconstruct = False
+            if tab_k == "desk" and prof_name:
+                sel_d = [
+                    s for s in state.sessions_by_prof.get(prof_name, [])
+                    if f"desk:{prof_name}:{s.session_id}" in state.selected_keys
+                ]
+                if not sel_d and r and r.kind == "desk":
+                    sel_d = [r.payload]
+                sess_ids = [s.session_id for s in sel_d if s.cli_session_id]
+                if sel_d:
+                    cwd_hint = sel_d[0].cwd
+            elif tab_k == "cli":
+                sel_c = [
+                    c for c in state.cli_sessions
+                    if f"cli:{c.profile_name}:{c.cli_session_id}" in state.selected_keys
+                ]
+                if not sel_c and r and r.kind == "cli":
+                    sel_c = [r.payload]
+                sess_ids = [c.cli_session_id for c in sel_c]
+                cli_only = True
+                if sel_c:
+                    from_p = sel_c[0].profile_name
+                    cwd_hint = sel_c[0].cwd
+            elif tab_k == "bridge":
+                reconstruct = True
+                if r and r.kind == "bridge":
+                    ptr_b = r.payload.get("pointer")
+                    brk_b = r.payload.get("broken")
+                    cwd_hint = (ptr_b.cwd if ptr_b else (brk_b.inferred_cwd if brk_b else None)) or None
+                    from_p = (ptr_b.primary_profile if ptr_b else (brk_b.primary_profile if brk_b else None)) or None
+
+            if not sess_ids and not reconstruct:
+                state.status_msg = "Highlight/select session(s) (or switch to RC tab) and press 'b' to assemble Remote Control."
+                continue
+
+            as_opts = [(f"Host under '{h.name}' ({h.email or h.cli_dir})", h.name) for h in state.all_profiles]
+            as_prof = _modal_pick(stdscr, "Assemble Remote Control — Target Profile:", as_opts, pairs)
+            if not as_prof:
+                continue
+            mode_opts: List[Tuple[str, Tuple[bool, str]]] = [
+                ("Show copy-paste commands / script", (False, "commands")),
+                ("Show commands + persistent spawn=worktree listener", (True, "commands")),
+            ]
+            if core.detect_os_name() != "windows" and shutil.which("tmux"):
+                mode_opts.append(("Launch detached tmux fleet (claudiply-rc)", (False, "tmux")))
+                mode_opts.append(("Launch tmux fleet + persistent spawn=worktree listener", (True, "tmux")))
+            mode_opts.append(("Launch as Claude background agents (`claude --bg`)", (False, "bg")))
+            if len(sess_ids) == 1 and not reconstruct:
+                mode_opts.append(("Launch right here in this terminal (--exec)", (False, "exec")))
+            picked_m = _modal_pick(stdscr, "How to host assembled Remote Control fleet?", mode_opts, pairs)
+            if not picked_m:
+                continue
+            with_lst, lmode = picked_m
+            try:
+                plan = core.build_assemble_plan(
+                    desk_profiles=state.desk_profiles,
+                    session_queries=sess_ids,
+                    from_profile=from_p,
+                    as_profile=as_prof,
+                    cli_only_search=cli_only,
+                    with_children=(tab_k == "desk"),
+                    reconstruct=reconstruct,
+                    reattach=reconstruct,
+                    with_listener=with_lst,
+                    listener_dir=cwd_hint,
+                    launch_mode=lmode,
+                )
+            except SystemExit as exc:
+                _modal_info(stdscr, "Assemble Blocked", str(exc).splitlines(), pairs)
+                continue
+
+            preview = [f"Mode: {plan.launch_mode} · {len(plan.units)} unit(s)"]
+            for u in plan.units[:8]:
+                preview.append(f"  [{u.kind}] {u.title} ({u.target_profile})")
+            preview.extend(f"WARN: {w}" for w in plan.warnings[:4])
+            if state.dry_run or lmode == "commands":
+                _modal_info(stdscr, "Assembled Remote Control Plan", preview + [""] + plan.script_text.splitlines(), pairs)
+                continue
+            if lmode == "exec" and len(plan.units) == 1:
+                u0 = plan.units[0]
+                if not u0.cwd or not Path(u0.cwd).is_dir():
+                    _modal_info(stdscr, "Cannot Launch", [f"Directory does not exist: {u0.cwd or '(unknown)'}"], pairs)
+                elif _modal_confirm(stdscr, "Launch Remote Control Session?", preview, pairs):
+                    if u0.needs_transfer or plan.reconstruct_plans:
+                        prep_plan = core.AssemblePlan(**{**plan.__dict__, "launch_mode": "commands"})
+                        core.execute_assemble_plan(prep_plan, force=False)
+                    return ("exec", (u0.cwd, u0.argv, u0.env))
+            elif _modal_confirm(stdscr, "Confirm Assemble Remote Control Fleet", preview, pairs):
+                try:
+                    res = core.execute_assemble_plan(plan, force=False)
+                    state.reload()
+                    state.status_msg = " · ".join(res.get("notes") or []) or "Assembled Remote Control fleet."
+                except SystemExit as exc:
+                    _modal_info(stdscr, "Assemble Error", str(exc).splitlines(), pairs)
 
         # --- Repair / Reset Remote Control ('f') ---
         elif ch == ord("f"):

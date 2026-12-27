@@ -162,7 +162,7 @@ class ClaudiplyTestCase(unittest.TestCase):
             "sync", "unshare", "bridge", "doctor",
         ):
             texts.append(self.run_cli(sub, "--help", desk_root=False).stdout)
-        for bsub in ("list", "rewrite", "reattach", "repair"):
+        for bsub in ("list", "rewrite", "reattach", "repair", "assemble"):
             texts.append(self.run_cli("bridge", bsub, "--help", desk_root=False).stdout)
 
         # Generic hygiene checks (always run, safe to publish)
@@ -1351,6 +1351,32 @@ class ClaudiplyTestCase(unittest.TestCase):
                 self.assertEqual(c_sync, 200, f"sync plan failed: {d_sync}")
                 self.assertTrue(d_sync["ok"])
 
+                # Verify Web API bridge-assemble (plan + execute commands mode with listener)
+                c_asm_p, d_asm_p = _req("POST", "/api/plan", {
+                    "action": "bridge-assemble",
+                    "sessionIds": [p_sid],
+                    "fromProfile": "work",
+                    "asProfile": "work2",
+                    "withChildren": False,
+                    "withListener": True,
+                    "spawn": "worktree",
+                    "launchMode": "commands",
+                })
+                self.assertEqual(c_asm_p, 200, f"bridge-assemble plan failed: {d_asm_p}")
+                self.assertEqual(d_asm_p["count"], 2)
+                self.assertIn("--remote-control", d_asm_p["script"])
+                self.assertIn("remote-control --spawn worktree", d_asm_p["script"])
+                c_asm_e, d_asm_e = _req("POST", "/api/execute", {
+                    "action": "bridge-assemble",
+                    "sessionIds": [p_sid],
+                    "fromProfile": "work",
+                    "asProfile": "work2",
+                    "withListener": True,
+                    "launchMode": "commands",
+                })
+                self.assertEqual(c_asm_e, 200, f"bridge-assemble execute failed: {d_asm_e}")
+                self.assertTrue(d_asm_e["ok"])
+
                 # Unlink back to standalone
                 c_ul, d_ul = _req("POST", "/api/execute", {
                     "action": "link-profile",
@@ -1379,6 +1405,128 @@ class ClaudiplyTestCase(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_bridge_assemble_subtree_reconstruct_cross_profile_and_listener(self) -> None:
+        base_cli = self._seed_base_cli("default")
+        self.run_cli("new-profile", "work", "default", "--bin-dir", str(self.bin_dir), "--yes")
+        self.run_cli("new-profile", "sandbox", "--standalone", "--cli-only", "--bin-dir", str(self.bin_dir), "--yes")
+
+        acc_w = "11111111-1111-1111-1111-111111111111"
+        acc_sb = "33333333-3333-3333-3333-333333333333"
+        org_w = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        org_sb = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        work_desk = self._seed_desk_profile("work", acc_w, org_w, "work@example.com", base_cli)
+        (self.tmp / ".claude-work" / ".claude.json").write_text(
+            json.dumps({
+                "remoteControlMachineId": "55555555-5555-5555-5555-555555555555",
+                "oauthAccount": {"accountUuid": acc_w, "organizationUuid": org_w, "emailAddress": "work@example.com"},
+            }),
+            encoding="utf-8",
+        )
+        sb_cli = self.tmp / ".claude-sandbox"
+        (sb_cli / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"accountUuid": acc_sb, "organizationUuid": org_sb, "emailAddress": "sb@example.com"}}),
+            encoding="utf-8",
+        )
+
+        repo_dir = self.tmp / "assemble_repo"
+        repo_dir.mkdir(parents=True)
+        slug = re.sub(r"[^A-Za-z0-9-]", "-", str(repo_dir))
+
+        p_sid = "local_91000001-1111-1111-1111-111111111111"
+        c_sid = "local_91000002-1111-1111-1111-111111111111"
+        p_cli = "9100aaaa-1111-1111-1111-111111111111"
+        c_cli = "9100bbbb-1111-1111-1111-111111111111"
+
+        (work_desk.sdir / f"{p_sid}.json").write_text(json.dumps({
+            "recordKind": "ccd", "sessionId": p_sid, "cliSessionId": p_cli,
+            "title": "API Gateway Refactor", "cwd": str(repo_dir), "lastActivityAt": 1790000000000,
+        }), encoding="utf-8")
+        (work_desk.sdir / f"{c_sid}.json").write_text(json.dumps({
+            "recordKind": "ccd", "sessionId": c_sid, "cliSessionId": c_cli,
+            "title": "Rate Limiter Side Task", "cwd": str(repo_dir), "lastActivityAt": 1790000001000,
+            "spawnedFrom": {"sessionId": p_sid, "sideSession": True},
+        }), encoding="utf-8")
+
+        proj_dir = base_cli / "projects" / slug
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        # Seed parent JSONL with an embedded bridge-session record (NO bridge-pointer.json on disk!)
+        (proj_dir / f"{p_cli}.jsonl").write_text(
+            "\n".join([
+                json.dumps({"type": "user", "sessionId": p_cli, "cwd": str(repo_dir), "message": {"role": "user", "content": "API Gateway Refactor"}}),
+                json.dumps({"type": "bridge-session", "sessionId": p_cli, "bridgeSessionId": "session_01HINTED", "environmentId": "env_01HINTED", "ownerAccountUuid": acc_w, "ownerOrganizationUuid": org_w}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        (proj_dir / f"{c_cli}.jsonl").write_text(
+            json.dumps({"type": "user", "sessionId": c_cli, "cwd": str(repo_dir), "message": {"role": "user", "content": "Rate Limiter Side Task"}}) + "\n",
+            encoding="utf-8",
+        )
+
+        # 1. Dry-run JSON: subtree + reconstruct + reattach + hybrid spawn=worktree listener
+        dry = json.loads(
+            self.run_cli(
+                "bridge", "assemble", "API Gateway",
+                "--from", "work", "--with-children",
+                "--reconstruct", "--reattach",
+                "--with-listener", "--spawn", "worktree", "--capacity", "16",
+                "--permission-mode", "acceptEdits",
+                "--dry-run", "--json",
+            ).stdout
+        )
+        self.assertEqual(len(dry["reconstruct"]), 1)
+        self.assertEqual(dry["reconstruct"][0]["sourceHint"], "jsonl:bridge-session")
+        self.assertEqual(dry["reconstruct"][0]["payload"]["sessionId"], "session_01HINTED")
+        kinds = [u["kind"] for u in dry["units"]]
+        self.assertEqual(kinds.count("resume-rc"), 2)
+        self.assertEqual(kinds.count("reattach-rc"), 1)
+        self.assertEqual(kinds.count("listener-rc"), 1)
+        self.assertIn("--remote-control", dry["script"])
+        self.assertIn("--permission-mode acceptEdits", dry["script"])
+        self.assertIn("--spawn worktree --capacity 16", dry["script"])
+        # Dry-run must NOT have written bridge-pointer.json
+        self.assertFalse((proj_dir / "bridge-pointer.json").exists())
+
+        # 2. Execute reconstruction (commands mode) writes bridge-pointer.json cleanly
+        self.run_cli("bridge", "assemble", "--reconstruct", "--reattach", "--yes")
+        bp = proj_dir / "bridge-pointer.json"
+        self.assertTrue(bp.is_file())
+        bp_data = json.loads(bp.read_text(encoding="utf-8"))
+        self.assertEqual(bp_data["sessionId"], "session_01HINTED")
+        self.assertEqual(bp_data["environmentId"], "env_01HINTED")
+        self.assertEqual(bp_data["dir"], str(repo_dir))
+
+        # 3. Cross-profile reassembly (--as sandbox, isolated projects/) + --bg against fake `claude`
+        # Make fake claude log its argv to a file so we verify exact --bg --resume --remote-control flags
+        log_file = self.tmp / "claude_argv.log"
+        if os.name == "nt":
+            (self.bin_dir / "claude.cmd").write_text(f'@echo off\r\necho %* >> "{log_file}"\r\nexit /b 0\r\n', encoding="utf-8")
+        else:
+            self.fake_claude.write_text(f'#!/bin/sh\necho "$@" >> "{log_file}"\necho "bg-agent-1"\n', encoding="utf-8")
+            self.fake_claude.chmod(0o755)
+
+        res_bg = json.loads(
+            self.run_cli(
+                "bridge", "assemble", p_sid,
+                "--from", "work", "--as", "sandbox",
+                "--bg", "--yes", "--json",
+            ).stdout
+        )
+        self.assertEqual(res_bg["exitCode"], 0)
+        self.assertEqual(len(res_bg["transferred"]), 1)
+        self.assertEqual(len(res_bg["launched"]), 1)
+        # Transferred transcript in sandbox has a fresh cloned UUID and stripped cross-account bridge-session!
+        sb_jsonls = list((sb_cli / "projects" / slug).glob("*.jsonl"))
+        self.assertEqual(len(sb_jsonls), 1)
+        new_id = sb_jsonls[0].stem
+        self.assertNotEqual(new_id, p_cli)
+        sb_recs = [json.loads(ln) for ln in sb_jsonls[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertFalse(any(r.get("type") == "bridge-session" for r in sb_recs))
+        self.assertTrue(all(r.get("sessionId") == new_id for r in sb_recs))
+        logged_args = log_file.read_text(encoding="utf-8")
+        self.assertIn("--bg", logged_args)
+        self.assertIn(f"--resume {new_id}", logged_args)
+        self.assertIn("--remote-control", logged_args)
 
 
 class Tuple_Desk:

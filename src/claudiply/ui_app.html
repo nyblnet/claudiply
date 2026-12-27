@@ -131,6 +131,7 @@ html, body {
 /* Custom subtle scrollbars */
 ::-webkit-scrollbar { width: 7px; height: 7px; }
 ::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-corner { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border-hi); border-radius: 99px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--faint); }
 
@@ -1156,6 +1157,7 @@ function buildCmdkCatalog() {
     { sec: "Actions", icon: "plus", title: "Create New Profile", sub: "Map onto existing base or spin up standalone", run: () => openNewProfileModal() },
     { sec: "Actions", icon: "link", title: "Link or Unlink Profile", sub: "Share config & projects/ or split standalone", run: () => openLinkProfileModal() },
     { sec: "Actions", icon: "sync", title: "Sync Desktop Sessions", sub: "Two-way sidebar sync across Desktop profiles", run: () => openSyncModal() },
+    { sec: "Actions", icon: "radio", title: "Assemble Remote Control Server Fleet", sub: "Resume sessions into Remote Control + reconstruct pointers + spawn listener", run: () => openAssembleModal() },
     { sec: "Actions", icon: "shield", title: "Open Doctor Diagnostics", sub: "Inspect symlinks, launchers, and health checks", run: () => openDoctorModal() },
     { sec: "Actions", icon: "sun", title: "Toggle Light / Dark Theme", sub: "Switch between Obsidian Atelier and Warm Alabaster", run: () => toggleTheme() },
     { sec: "Actions", icon: "refresh", title: "Refresh Workspace from Disk", sub: "Reload profiles, sessions, and bridges", run: () => loadState() },
@@ -2178,26 +2180,49 @@ function renderRc() {
   const all = STATE.bridges || [];
   const liveCnt = all.filter(b => b.isLive).length;
   const brokenCnt = all.filter(b => b.issues && b.issues.length).length;
+  const shownSlugs = new Set(all.map(b => b.slug));
+  const recon = (STATE.reconstructableBridges || []).filter(r => !shownSlugs.has(r.slug));
   const chips = document.getElementById("rcSummaryChips");
   if (chips) {
     chips.innerHTML = `
       <span class="badge green num"><span class="mini-dot"></span>${liveCnt} live</span>
       <span class="badge ${brokenCnt ? 'red' : ''} num">${brokenCnt} issue${brokenCnt === 1 ? '' : 's'}</span>
-      ${brokenCnt ? `<button class="primary sm" onclick="planAndConfirm({action:'bridge-repair', target:'', updateAccount:true})">${ico("wrench", "ico-sm")}Repair All Broken</button>` : ""}
+      ${recon.length ? `<span class="badge cyan num">${recon.length} recoverable</span>` : ""}
+      ${brokenCnt ? `<button class="sm" onclick="planAndConfirm({action:'bridge-repair', target:'', updateAccount:true})">${ico("wrench", "ico-sm")}Repair All</button>` : ""}
+      <button class="primary sm" onclick="openAssembleModal()">${ico("radio", "ico-sm")}Assemble Fleet…</button>
     `;
   }
 
   const list = all.filter(b => !SEARCH || [b.repo, b.cwd, b.sessionId, b.slug, b.profile].join(" ").toLowerCase().includes(SEARCH));
-  if (!list.length) {
+  const reconHtml = recon.map((r, idx) => `
+    <article class="rc-card" style="border-color:var(--cyan-border);animation-delay:${idx * 40}ms;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="badge cyan">${ico("layers", "ico-sm")}Recoverable Pointer</span>
+        <strong style="font-family:var(--display);font-size:15px;">${esc(r.repo)}</strong>
+        <span class="badge purple">${esc(r.sourceHint)}</span>
+      </div>
+      <div class="kv">
+        <span class="k">Profile</span><span class="v">${esc(r.profile)}</span>
+        <span class="k">Session ID</span><span class="v">${esc(r.sessionId || "(from hint)")}</span>
+        <span class="k">CWD</span><span class="v">${esc(r.shortCwd || "(unknown)")}</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:6px;border-top:1px solid var(--border);">
+        <button class="primary sm" onclick="openAssembleModal({repo:${jsArg(r.repo)}, fromProfile:${jsArg(r.profile)}, reconstruct:true, reattach:true})">${ico("radio", "ico-sm")}Reconstruct &amp; Assemble…</button>
+      </div>
+    </article>
+  `).join("");
+
+  if (!list.length && !recon.length) {
     el.innerHTML = `
       <div class="empty-panel">
         <div class="add-orb">${ico("radio", "ico-lg")}</div>
         <strong style="font-family:var(--display);font-size:15px;color:var(--text);">No Remote Control Bridges Found</strong>
-        <div style="font-size:12.5px;line-height:1.5;">Start a bridge with <code>claude remote-control</code> in any repository and its live pointer, reattach command, and repair controls will appear here.</div>
+        <div style="font-size:12.5px;line-height:1.5;">Reassemble any local Desktop or CLI sessions into live Remote Control, or launch a persistent <code>claude remote-control --spawn=worktree</code> listener.</div>
+        <button class="primary" onclick="openAssembleModal()">${ico("radio")}Assemble Remote Control Fleet…</button>
       </div>`;
     return;
   }
-  el.innerHTML = list.map((b, idx) => {
+  el.innerHTML = reconHtml + list.map((b, idx) => {
     const isBroken = b.issues && b.issues.length > 0;
     const beaconCls = b.isLive ? "live" : (isBroken ? "broken" : "");
     const statusB = b.isLive
@@ -2273,6 +2298,7 @@ function renderBatchBar() {
       <button class="primary sm" onclick="openBatchTransfer('move')">${ico("move", "ico-sm")}Move</button>
       <button class="sm" onclick="openBatchTransfer('copy')">${ico("copy", "ico-sm")}Copy</button>
       <button class="sm" onclick="openBatchRelocate()">${ico("folder", "ico-sm")}Relocate CWD</button>
+      <button class="sm" onclick="openBatchAssemble()">${ico("radio", "ico-sm")}Remote Control</button>
       ${first.kind === 'cli' ? `<button class="sm" onclick="openBatchImport()">${ico("desktop", "ico-sm")}Import → Desktop</button>` : ""}
     ` : `<span style="color:var(--muted);font-size:12px;">Select sessions from one profile for batch actions</span>`}
     <button class="ghost sm" onclick="SELECTED.clear(); renderAll()">${ico("x", "ico-sm")}Clear</button>
@@ -2319,6 +2345,7 @@ function renderInspector() {
           <button class="sm" onclick="openSingleTransfer('copy','desk','${esc(FOCUSED.profile)}','${esc(n.sessionId)}')">${ico("copy", "ico-sm")}Copy / Clone…</button>
           <button class="sm" onclick="openRelocateModal('desktop',${jsArg(FOCUSED.profile)},${jsArg([n.sessionId])},${jsArg(n.cwd)})">${ico("folder", "ico-sm")}Relocate CWD…</button>
           <button class="sm" onclick="openReparentModal(${jsArg(FOCUSED.profile)},${jsArg(n.sessionId)})">${ico("branch", "ico-sm")}Reparent</button>
+          ${n.hasTranscript ? `<button class="full sm" onclick="openAssembleModal({sessionIds:${jsArg([n.sessionId])}, fromProfile:${jsArg(FOCUSED.profile)}, cwd:${jsArg(n.cwd)}, withChildren:${subIds.length > 1 ? 'true' : 'false'}, label:${jsArg(n.title)}})">${ico("radio", "ico-sm")}Reassemble into Remote Control…</button>` : ""}
           ${subIds.length > 1 ? `<button class="full sm" onclick="selectSubtree('${esc(FOCUSED.profile)}','${esc(n.sessionId)}')">${ico("layers", "ico-sm")}Select Full Subtree (${subIds.length} sessions)</button>` : ""}
         </div>
       </div>
@@ -2377,7 +2404,8 @@ function renderInspector() {
           <button class="primary full sm" onclick="openSingleTransfer('move','cli','${esc(s.profile)}','${esc(s.cliSessionId)}','desktop')">${ico("desktop", "ico-sm")}Import / Promote → Desktop…</button>
           <button class="sm" onclick="openSingleTransfer('move','cli','${esc(s.profile)}','${esc(s.cliSessionId)}','cli')">${ico("move", "ico-sm")}Move to CLI…</button>
           <button class="sm" onclick="openSingleTransfer('copy','cli','${esc(s.profile)}','${esc(s.cliSessionId)}','cli')">${ico("copy", "ico-sm")}Clone CLI…</button>
-          <button class="full sm" onclick="openRelocateModal('cli',${jsArg(s.profile)},${jsArg([s.cliSessionId])},${jsArg(s.cwd)})">${ico("folder", "ico-sm")}Relocate CWD…</button>
+          <button class="sm" onclick="openRelocateModal('cli',${jsArg(s.profile)},${jsArg([s.cliSessionId])},${jsArg(s.cwd)})">${ico("folder", "ico-sm")}Relocate…</button>
+          <button class="sm" onclick="openAssembleModal({sessionIds:${jsArg([s.cliSessionId])}, fromProfile:${jsArg(s.profile)}, cliOnly:true, cwd:${jsArg(s.cwd)}, label:${jsArg(s.title)}})">${ico("radio", "ico-sm")}Remote Control…</button>
         </div>
       </div>
       <div class="insp-sec">
@@ -2503,7 +2531,7 @@ function classifyPlanLine(line) {
   const l = line.toLowerCase();
   if (/(remove|delete|unlink|destroy|reset|error)/.test(l)) return "pl-del";
   if (/(warn|strip|backup|pre-link|stale|override)/.test(l)) return "pl-warn";
-  if (/(create|mkdir|write|symlink|link|copy|clone|import|seed|restore)/.test(l)) return "pl-add";
+  if (/(create|mkdir|write|symlink|link|copy|clone|import|seed|restore|launch)/.test(l)) return "pl-add";
   if (/(move|relocat|remap|sync|update|->|→)/.test(l)) return "pl-move";
   return "";
 }
@@ -2517,16 +2545,30 @@ async function planAndConfirm(payload) {
   const hasWarnings = res.warnings && res.warnings.length > 0;
   window._PENDING_PAYLOAD = payload;
   const planRows = (res.details || []).map(d => `<div class="plan-line ${classifyPlanLine(d)}">${esc(d)}</div>`).join("") || `<div class="plan-line pl-add">Ready to apply.</div>`;
+  const scriptHtml = res.script ? `
+    <div>
+      <div class="sec-micro" style="display:flex;align-items:center;justify-content:space-between;">
+        <span>Assembled Shell Script</span>
+        <button class="sm" onclick="copyLauncher(this, ${jsArg(res.script)})">${ico("copy", "ico-sm")}<span>Copy Script</span></button>
+      </div>
+      <div class="code-box" style="max-height:140px;overflow:auto;">${esc(res.script)}</div>
+    </div>
+  ` : "";
+  const isAssemble = payload.action === "bridge-assemble";
+  const applyLbl = isAssemble
+    ? (payload.launchMode === "tmux" ? "Launch tmux Fleet" : payload.launchMode === "bg" ? "Launch Background Agents" : "Apply & Prepare Commands")
+    : "Apply Plan";
   openModal(
     "Dry-Run Plan Preview",
     `
       <div style="font-family:var(--display);font-size:14px;font-weight:650;letter-spacing:-0.015em;">${esc(res.summary)}</div>
       ${hasWarnings ? `<div class="warn-box">${res.warnings.map(w => `• ${esc(w)}`).join("<br>")}</div>` : ""}
       <div class="plan-list">${planRows}</div>
+      ${scriptHtml}
       ${hasWarnings ? `<label class="toggle-chip"><input type="checkbox" id="chkModalForce"> Force override warnings / conflicts</label>` : ""}
     `,
     `<button onclick="closeModal()">Cancel</button>
-     <button class="primary" onclick="executePending()">${ico("check", "ico-sm")}Apply Plan</button>`
+     <button class="primary" onclick="executePending()">${ico("check", "ico-sm")}${esc(applyLbl)}</button>`
   );
 }
 
@@ -2539,8 +2581,23 @@ async function executePending() {
     openModal("Execution Failed", `<div class="err-box">${esc(res.error)}</div>`, `<button onclick="closeModal()">Close</button>`);
     return;
   }
-  closeModal();
   SELECTED.clear();
+  if (payload.action === "bridge-assemble" && res.script) {
+    const notesHtml = (res.notes || []).map(n => `<div class="plan-line pl-add">${esc(n)}</div>`).join("");
+    openModal(
+      "Remote Control Fleet Ready",
+      `
+        <div style="font-family:var(--display);font-size:14px;font-weight:650;">${esc(res.summary)}</div>
+        ${notesHtml ? `<div class="plan-list">${notesHtml}</div>` : ""}
+        <div class="sec-micro">Commands / Script</div>
+        <div class="code-box" style="max-height:200px;overflow:auto;">${esc(res.script)}</div>
+      `,
+      `<button class="sm" onclick="copyLauncher(this, ${jsArg(res.script)})">${ico("copy", "ico-sm")}<span>Copy Script</span></button>
+       <button class="primary" onclick="closeModal()">Done</button>`
+    );
+  } else {
+    closeModal();
+  }
   toast(res.message || "Done!");
   await loadState();
 }
@@ -2799,6 +2856,130 @@ function submitRemoveProfileModal(profName) {
     cliOnly: scope === "cli-only",
     deskOnly: scope === "desk-only",
     keepData: scope === "keep-data",
+  });
+}
+
+function openBatchAssemble() {
+  const items = Array.from(SELECTED.values());
+  if (!items.length) return;
+  const first = items[0];
+  openAssembleModal({
+    sessionIds: items.map(x => x.id),
+    fromProfile: first.profile,
+    cliOnly: first.kind === "cli",
+    withChildren: WITH_CHILDREN,
+    label: `${items.length} selected session(s)`,
+  });
+}
+
+function openAssembleModal(opts = {}) {
+  const sessionIds = opts.sessionIds || [];
+  const hasSessions = sessionIds.length > 0;
+  const profOpts = STATE.profiles.map(p => `<option value="${esc(p.name)}" ${p.name === (opts.fromProfile || STATE.profiles[0]?.name) ? "selected" : ""}>${esc(p.name)} (${esc(p.email || p.cliDir)})</option>`).join("");
+  const repoOpts = STATE.repos.map(r => `<option value="${esc(r.name)}" ${r.name === opts.repo ? "selected" : ""}>${esc(r.name)} — ${esc(r.shortPath)} (${r.count})</option>`).join("");
+  const hasTmux = Boolean(STATE.capabilities && STATE.capabilities.tmux);
+  const defRecon = Boolean(opts.reconstruct || (!hasSessions && (STATE.reconstructableBridges || []).length > 0));
+  const defListener = opts.withListener !== undefined ? Boolean(opts.withListener) : !hasSessions;
+
+  window._ASSEMBLE_CTX = { sessionIds, fromProfile: opts.fromProfile || null, cliOnly: Boolean(opts.cliOnly), cwd: opts.cwd || "" };
+
+  openModal(
+    "Assemble Remote Control Server Fleet",
+    `
+      <div style="color:var(--muted);font-size:12.5px;line-height:1.5;">
+        Reassemble local Desktop/CLI sessions into live Remote Control (<code>claude --resume … --remote-control</code>), rebuild missing <code>bridge-pointer.json</code> files, and optionally pair with a persistent <code>claude remote-control --spawn=worktree</code> server.
+      </div>
+      ${hasSessions ? `
+        <div class="plan-line pl-move">Selected: <strong>${esc(opts.label || `${sessionIds.length} session(s)`)}</strong> (${esc(opts.fromProfile || "auto")})</div>
+      ` : `
+        <div class="form-row">
+          <label>Select sessions by repository (optional)</label>
+          <select id="selAsmRepo">
+            <option value="">— none (reconstruct / listener only) —</option>
+            ${repoOpts}
+          </select>
+        </div>
+      `}
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div class="form-row">
+          <label>Host under profile (--as)</label>
+          <select id="selAsmProfile">${profOpts}</select>
+        </div>
+        <div class="form-row">
+          <label>Permission mode</label>
+          <select id="selAsmPerm">
+            <option value="">Default (inherit)</option>
+            <option value="acceptEdits">acceptEdits</option>
+            <option value="auto">auto</option>
+            <option value="plan">plan</option>
+            <option value="dontAsk">dontAsk</option>
+            <option value="bypassPermissions">bypassPermissions</option>
+          </select>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        ${hasSessions && !opts.cliOnly ? `<label class="toggle-chip ${opts.withChildren ? 'on' : ''}"><input type="checkbox" id="chkAsmKids" ${opts.withChildren ? "checked" : ""}> Include descendant child sessions (--with-children)</label>` : ""}
+        <label class="toggle-chip ${defRecon ? 'on' : ''}"><input type="checkbox" id="chkAsmRecon" ${defRecon ? "checked" : ""}> Reconstruct missing/corrupt bridge-pointer.json from transcripts &amp; Desktop hints</label>
+        <label class="toggle-chip ${defListener ? 'on' : ''}"><input type="checkbox" id="chkAsmListener" ${defListener ? "checked" : ""} onchange="document.getElementById('asmListenerOpts').classList.toggle('hidden', !this.checked)"> Include persistent spawn listener (claude remote-control --spawn)</label>
+      </div>
+      <div id="asmListenerOpts" class="${defListener ? "" : "hidden"}" style="display:grid;grid-template-columns:1fr 90px;gap:10px;padding:10px;background:var(--bg-inset);border:1px solid var(--border);border-radius:10px;">
+        <div class="form-row">
+          <label>Listener spawn mode</label>
+          <select id="selAsmSpawn">
+            <option value="worktree">worktree (isolated git worktree per remote session)</option>
+            <option value="same-dir">same-dir (shared working directory)</option>
+            <option value="session">session (classic single-session mode)</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label>Capacity</label>
+          <input id="inpAsmCap" type="text" value="32">
+        </div>
+      </div>
+      <div id="asmLaunchGrid" style="display:grid;grid-template-columns:1fr;gap:10px;">
+        <div class="form-row">
+          <label>Launch mode</label>
+          <select id="selAsmLaunch" onchange="const isT=this.value==='tmux'; document.getElementById('asmTmuxRow').classList.toggle('hidden', !isT); document.getElementById('asmLaunchGrid').style.gridTemplateColumns=isT?'1fr 1fr':'1fr';">
+            <option value="commands">Copy-paste Commands / Script (safe)</option>
+            <option value="tmux" ${hasTmux ? "" : "disabled"}>Detached tmux Fleet${hasTmux ? "" : " (tmux not installed)"}</option>
+            <option value="bg">Claude Background Agents (claude --bg)</option>
+          </select>
+        </div>
+        <div class="form-row hidden" id="asmTmuxRow">
+          <label>tmux session name</label>
+          <input id="inpAsmTmux" type="text" value="claudiply-rc">
+        </div>
+      </div>
+    `,
+    `<button onclick="closeModal()">Cancel</button>
+     <button class="primary" onclick="submitAssembleModal()">Preview Fleet Plan →</button>`
+  );
+}
+
+function submitAssembleModal() {
+  const ctx = window._ASSEMBLE_CTX || {};
+  const recon = Boolean(document.getElementById("chkAsmRecon")?.checked);
+  const withListener = Boolean(document.getElementById("chkAsmListener")?.checked);
+  const repoVal = document.getElementById("selAsmRepo")?.value || "";
+  const launchMode = document.getElementById("selAsmLaunch").value;
+  const capRaw = parseInt(document.getElementById("inpAsmCap")?.value || "32", 10);
+  planAndConfirm({
+    action: "bridge-assemble",
+    sessionIds: ctx.sessionIds || [],
+    fromProfile: ctx.fromProfile || null,
+    asProfile: document.getElementById("selAsmProfile").value || null,
+    cliOnly: Boolean(ctx.cliOnly),
+    repo: repoVal,
+    withChildren: Boolean(document.getElementById("chkAsmKids")?.checked),
+    reconstruct: recon,
+    reattach: recon,
+    withListener,
+    spawn: document.getElementById("selAsmSpawn")?.value || "worktree",
+    capacity: Number.isFinite(capRaw) && capRaw > 0 ? capRaw : 32,
+    listenerDir: ctx.cwd || null,
+    permissionMode: document.getElementById("selAsmPerm").value || null,
+    launchMode,
+    tmuxSession: (document.getElementById("inpAsmTmux")?.value || "claudiply-rc").trim(),
   });
 }
 

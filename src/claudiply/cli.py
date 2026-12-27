@@ -7466,6 +7466,982 @@ def cmd_bridge_repair(args: argparse.Namespace, desk_profiles: Optional[Sequence
     return 0
 
 
+@dataclass
+class ReconstructPointerPlan:
+    path: Path
+    slug: str
+    repo_label: str
+    cwd: str
+    is_worktree: bool
+    source_hint: str  # "backup", "jsonl:bridge-session", "desktop:bridgeSessionIds", "worktree"
+    payload: Dict[str, Any]
+    profile_name: str
+    cli_dir: Path
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class AssembleUnit:
+    kind: str  # "resume-rc", "reattach-rc", "listener-rc"
+    title: str
+    rc_name: str
+    cwd: str
+    repo: str
+    src_profile: str
+    target_profile: str
+    target_cli_dir: Path
+    session_id: str
+    cli_session_id: str
+    command: str
+    argv: List[str]
+    env: Dict[str, str]
+    needs_transfer: bool = False
+    transfer_mode: str = ""  # "", "copy", "move"
+    src_jsonl: Optional[Path] = None
+    src_sub: Optional[Path] = None
+    slug: str = ""
+    new_cli_session_id: str = ""
+    cross_account: bool = False
+    reconstruct_plan: Optional[ReconstructPointerPlan] = None
+    warnings: List[str] = field(default_factory=list)
+    live_pids: List[int] = field(default_factory=list)
+
+
+@dataclass
+class AssemblePlan:
+    units: List[AssembleUnit]
+    reconstruct_plans: List[ReconstructPointerPlan]
+    launch_mode: str  # "commands", "tmux", "bg", "exec"
+    tmux_session: str
+    target_profile: str
+    warnings: List[str]
+    script_text: str
+
+
+def _sanitize_rc_name(title: str, prefix: Optional[str] = None, max_len: int = 56) -> str:
+    clean = " ".join((title or "session").split()).strip()
+    if prefix:
+        clean = f"{prefix.strip()}: {clean}" if clean else prefix.strip()
+    if len(clean) > max_len:
+        clean = clean[: max_len - 1].rstrip() + "…"
+    return clean or "session"
+
+
+def _format_rc_resume_command(
+    cli_session_id: str,
+    cwd: str,
+    target: ProfileHandle,
+    os_name: str,
+    rc_name: Optional[str] = None,
+    bg: bool = False,
+    permission_mode: Optional[str] = None,
+    allow_account_switch: bool = False,
+) -> Tuple[str, List[str], Dict[str, str]]:
+    """Format a `claude [--bg] --resume <uuid> --remote-control [name]` command."""
+    argv: List[str] = ["claude"]
+    if bg:
+        argv.append("--bg")
+    argv.extend(["--resume", cli_session_id, "--remote-control"])
+    if rc_name:
+        argv.append(rc_name)
+    if permission_mode:
+        argv.extend(["--permission-mode", permission_mode])
+    if allow_account_switch:
+        argv.append("--allow-account-switch")
+
+    env_override: Dict[str, str] = {"CLAUDE_CONFIG_DIR": str(target.cli_dir)}
+    cwd_str = cwd or "<repo-dir>"
+    tail = argv[1:]
+
+    if os_name == "windows":
+        q_tail = " ".join(f'"{a}"' if (" " in a or not a) else a for a in tail)
+        if target.cli_launcher and target.name != "default":
+            cmd_str = f'cd /d "{cwd_str}" && {target.cli_launcher} {q_tail}'
+        elif target.name == "default" and os.path.realpath(target.cli_dir) == os.path.realpath(Path.home() / ".claude"):
+            cmd_str = f'cd /d "{cwd_str}" && claude {q_tail}'
+        else:
+            cmd_str = f'cd /d "{cwd_str}" && set "CLAUDE_CONFIG_DIR={target.cli_dir}" && claude {q_tail}'
+        return cmd_str, argv, env_override
+
+    q_tail = " ".join(shlex.quote(a) for a in tail)
+    if target.cli_launcher and target.name != "default":
+        cmd_str = f"cd {shlex.quote(cwd_str)} && {shlex.quote(target.cli_launcher)} {q_tail}"
+    elif target.name == "default" and os.path.realpath(target.cli_dir) == os.path.realpath(Path.home() / ".claude"):
+        cmd_str = f"cd {shlex.quote(cwd_str)} && claude {q_tail}"
+    else:
+        cli_expr = short_path(str(target.cli_dir))
+        cli_q = shlex.quote(cli_expr) if " " in cli_expr else cli_expr
+        cmd_str = f"cd {shlex.quote(cwd_str)} && CLAUDE_CONFIG_DIR={cli_q} claude {q_tail}"
+    return cmd_str, argv, env_override
+
+
+def _format_rc_listener_command(
+    cwd: str,
+    target: ProfileHandle,
+    os_name: str,
+    spawn: str = "worktree",
+    capacity: int = 32,
+    permission_mode: Optional[str] = None,
+    name: Optional[str] = None,
+) -> Tuple[str, List[str], Dict[str, str]]:
+    """Format a persistent `claude remote-control --spawn ...` server listener command."""
+    argv: List[str] = ["claude", "remote-control", "--spawn", spawn, "--capacity", str(capacity)]
+    if permission_mode:
+        argv.extend(["--permission-mode", permission_mode])
+    if name:
+        argv.extend(["--name", name])
+
+    env_override: Dict[str, str] = {"CLAUDE_CONFIG_DIR": str(target.cli_dir)}
+    cwd_str = cwd or "<repo-dir>"
+    tail = argv[1:]
+
+    if os_name == "windows":
+        q_tail = " ".join(f'"{a}"' if (" " in a or not a) else a for a in tail)
+        if target.cli_launcher and target.name != "default":
+            cmd_str = f'cd /d "{cwd_str}" && {target.cli_launcher} {q_tail}'
+        elif target.name == "default" and os.path.realpath(target.cli_dir) == os.path.realpath(Path.home() / ".claude"):
+            cmd_str = f'cd /d "{cwd_str}" && claude {q_tail}'
+        else:
+            cmd_str = f'cd /d "{cwd_str}" && set "CLAUDE_CONFIG_DIR={target.cli_dir}" && claude {q_tail}'
+        return cmd_str, argv, env_override
+
+    q_tail = " ".join(shlex.quote(a) for a in tail)
+    if target.cli_launcher and target.name != "default":
+        cmd_str = f"cd {shlex.quote(cwd_str)} && {shlex.quote(target.cli_launcher)} {q_tail}"
+    elif target.name == "default" and os.path.realpath(target.cli_dir) == os.path.realpath(Path.home() / ".claude"):
+        cmd_str = f"cd {shlex.quote(cwd_str)} && claude {q_tail}"
+    else:
+        cli_expr = short_path(str(target.cli_dir))
+        cli_q = shlex.quote(cli_expr) if " " in cli_expr else cli_expr
+        cmd_str = f"cd {shlex.quote(cwd_str)} && CLAUDE_CONFIG_DIR={cli_q} claude {q_tail}"
+    return cmd_str, argv, env_override
+
+
+def discover_reconstructable_bridges(
+    desk_profiles: Optional[Sequence[DeskProfile]] = None,
+    profile_filter: Optional[str] = None,
+    repo_filter: str = "",
+) -> List[ReconstructPointerPlan]:
+    """Find project dirs with missing/corrupt bridge-pointer.json recoverable from backups, .jsonl bridge-session records, or Desktop metadata."""
+    pointers, cli_dirs, cli_meta = discover_bridge_pointers(profile_filter=profile_filter)
+    pf_name: Optional[str] = None
+    if profile_filter:
+        pf_name, _ = _resolve_cli_target_dir(profile_filter, cli_dirs)
+
+    # Known valid environments/dirs by parent slug (for worktree reconstruction)
+    known_env_by_slug: Dict[str, str] = {}
+    known_dir_by_slug: Dict[str, str] = {}
+    for p in pointers:
+        if p.environment_id and not p.is_worktree:
+            known_env_by_slug[p.slug] = p.environment_id
+        if p.cwd and not p.is_worktree:
+            known_dir_by_slug[p.slug] = p.cwd
+
+    # Index Desktop sessions with bridgeSessionIds by cliSessionId and slug
+    desk_bridge_by_cli: Dict[str, Tuple[str, str, str]] = {}  # cli_sid -> (bridge_sid, env_id, cwd)
+    desk_bridge_by_slug: Dict[str, Tuple[str, str, str]] = {}
+    for dp in (desk_profiles or []):
+        if not dp.account_uuid:
+            continue
+        for ds in load_sessions(dp, include_archived=True):
+            bsids = ds.raw.get("bridgeSessionIds")
+            if not isinstance(bsids, list) or not bsids:
+                continue
+            bsid = str(bsids[-1] or "").strip()
+            if not bsid:
+                continue
+            env_id = str(ds.raw.get("startedFromEnvironmentId") or "").strip()
+            if ds.cli_session_id:
+                desk_bridge_by_cli[ds.cli_session_id] = (bsid, env_id, ds.cwd)
+            if ds.cwd:
+                desk_bridge_by_slug[slug_for_cwd(ds.cwd)] = (bsid, env_id, ds.cwd)
+
+    real_proj_to_profiles: Dict[str, Tuple[Path, List[str]]] = {}
+    for pname, cdir in sorted(cli_dirs.items()):
+        pdir = cdir / "projects"
+        if not pdir.is_dir():
+            continue
+        rpath = os.path.realpath(pdir)
+        entry = real_proj_to_profiles.setdefault(rpath, (Path(rpath), []))
+        entry[1].append(pname)
+
+    rq = repo_filter.strip().lower()
+    plans: List[ReconstructPointerPlan] = []
+    seen_dirs: set = set()
+
+    for _, (real_pdir, pnames) in sorted(real_proj_to_profiles.items()):
+        if pf_name and pf_name not in pnames:
+            continue
+        for proj_dir in sorted(real_pdir.iterdir()):
+            if not proj_dir.is_dir():
+                continue
+            rp_dir = os.path.realpath(proj_dir)
+            if rp_dir in seen_dirs:
+                continue
+            bp = proj_dir / "bridge-pointer.json"
+            existing = load_json_safe(bp) if bp.exists() else None
+            # Skip directories that already have a valid pointer with sessionId
+            if isinstance(existing, dict) and existing.get("sessionId"):
+                continue
+
+            slug = proj_dir.name
+            is_wt = WORKTREE_BRIDGE_MARKER in slug
+            valid_baks = _find_valid_bridge_backups(proj_dir)
+            jsonls, jhint = _find_jsonl_bridge_hints(proj_dir)
+
+            source_hint = ""
+            sid = ""
+            env_id = ""
+            cwd = ""
+            acc_uuid = ""
+            org_uuid = ""
+            machine_id = ""
+
+            if valid_baks:
+                bdata = valid_baks[0][1]
+                source_hint = "backup"
+                sid = str(bdata.get("sessionId") or "")
+                env_id = str(bdata.get("environmentId") or "")
+                cwd = str(bdata.get("dir") or "")
+                acc_uuid = str(bdata.get("accountUuid") or "")
+                org_uuid = str(bdata.get("organizationUuid") or "")
+                machine_id = str(bdata.get("machineId") or "")
+            elif jhint:
+                source_hint = "jsonl:bridge-session"
+                sid = str(jhint.get("bridgeSessionId") or jhint.get("remoteSessionId") or jhint.get("bridgeId") or "")
+                env_id = str(jhint.get("environmentId") or jhint.get("envId") or "")
+                acc_uuid = str(jhint.get("ownerAccountUuid") or jhint.get("accountUuid") or "")
+                org_uuid = str(jhint.get("ownerOrganizationUuid") or jhint.get("organizationUuid") or "")
+            else:
+                # Try Desktop metadata hints
+                for jf in jsonls:
+                    if jf.stem in desk_bridge_by_cli:
+                        sid, env_id, cwd = desk_bridge_by_cli[jf.stem]
+                        source_hint = "desktop:bridgeSessionIds"
+                        break
+                if not sid and slug in desk_bridge_by_slug:
+                    sid, env_id, cwd = desk_bridge_by_slug[slug]
+                    source_hint = "desktop:bridgeSessionIds"
+
+            if not sid and not (is_wt and valid_baks):
+                continue
+
+            if not cwd and is_wt:
+                parent_slug, cse_suffix = slug.split(WORKTREE_BRIDGE_MARKER, 1)
+                pdir_str = known_dir_by_slug.get(parent_slug, "")
+                if pdir_str:
+                    cwd = str(Path(pdir_str) / ".claude" / "worktrees" / f"bridge-cse_{cse_suffix}")
+            if not cwd:
+                cwd = _infer_cwd_from_jsonl(proj_dir)
+            if not env_id and is_wt:
+                parent_slug = slug.split(WORKTREE_BRIDGE_MARKER, 1)[0]
+                env_id = known_env_by_slug.get(parent_slug, "")
+
+            repo_label = Path(cwd).name if cwd else slug
+            if rq and rq not in slug.lower() and rq not in cwd.lower() and rq not in repo_label.lower():
+                continue
+
+            primary = pf_name if (pf_name and pf_name in pnames) else pnames[0]
+            if not pf_name and acc_uuid:
+                for pn in pnames:
+                    if cli_meta.get(pn, {}).get("accountUuid") == acc_uuid:
+                        primary = pn
+                        break
+
+            pmeta = cli_meta.get(primary, {})
+            payload: Dict[str, Any] = {
+                "sessionId": sid,
+                "source": "standalone",
+            }
+            if env_id:
+                payload["environmentId"] = env_id
+            if cwd:
+                payload["dir"] = cwd
+            if not is_wt:
+                eff_mid = machine_id or pmeta.get("remoteControlMachineId", "")
+                eff_acc = acc_uuid or pmeta.get("accountUuid", "")
+                eff_org = org_uuid or pmeta.get("organizationUuid", "")
+                if eff_mid:
+                    payload["machineId"] = eff_mid
+                if eff_acc:
+                    payload["accountUuid"] = eff_acc
+                if eff_org:
+                    payload["organizationUuid"] = eff_org
+
+            warnings: List[str] = []
+            if not env_id:
+                warnings.append("environmentId not present in hint (reattach via --session-id still works if server session is active)")
+            if cwd and not Path(cwd).is_dir():
+                warnings.append(f"inferred CWD does not exist on disk: {short_path(cwd)}")
+            if acc_uuid and pmeta.get("accountUuid") and acc_uuid != pmeta["accountUuid"]:
+                warnings.append(f"bridge hint belongs to another account ({acc_uuid[:8]}…)")
+
+            seen_dirs.add(rp_dir)
+            plans.append(
+                ReconstructPointerPlan(
+                    path=bp,
+                    slug=slug,
+                    repo_label=repo_label,
+                    cwd=cwd,
+                    is_worktree=is_wt,
+                    source_hint=source_hint,
+                    payload=payload,
+                    profile_name=primary,
+                    cli_dir=cli_dirs[primary],
+                    warnings=warnings,
+                )
+            )
+    return plans
+
+
+def execute_reconstruct_pointer(plan: ReconstructPointerPlan) -> Optional[Path]:
+    """Atomically write a reconstructed bridge-pointer.json (backing up any existing corrupt file first)."""
+    bak_path: Optional[Path] = None
+    if plan.path.exists():
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        bak_path = plan.path.parent / f"bridge-pointer.json.bak-{ts}"
+        shutil.copy2(plan.path, bak_path)
+    plan.path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(plan.path, plan.payload, indent=2, mode=0o600)
+    return bak_path
+
+
+def build_assemble_plan(
+    desk_profiles: Sequence[DeskProfile],
+    session_queries: Sequence[str] = (),
+    from_profile: Optional[str] = None,
+    as_profile: Optional[str] = None,
+    transfer_mode: str = "copy",
+    repo_filter: str = "",
+    cli_only_search: bool = False,
+    with_children: bool = False,
+    reconstruct: bool = False,
+    reattach: bool = False,
+    with_listener: bool = False,
+    spawn_mode: str = "worktree",
+    capacity: int = 32,
+    listener_dir: Optional[str] = None,
+    permission_mode: Optional[str] = None,
+    name_prefix: Optional[str] = None,
+    allow_account_switch: bool = False,
+    launch_mode: str = "commands",
+    tmux_session: str = "claudiply-rc",
+) -> AssemblePlan:
+    """Build a unified Remote Control reassembly plan (resumed sessions + pointer reconstruction + optional spawn listener)."""
+    all_profiles = discover_all_profiles(desk_profiles)
+    if not all_profiles:
+        raise SystemExit("error: no Claude profiles found.")
+    handle_by_name = {h.name: h for h in all_profiles}
+    from_h = resolve_any_profile(from_profile, desk_profiles, all_profiles) if from_profile else None
+    as_h = resolve_any_profile(as_profile, desk_profiles, all_profiles) if as_profile else None
+    os_name = detect_os_name()
+    running_procs = _list_claude_processes()
+
+    # 1. Reconstructable missing/corrupt bridge pointers
+    recon_plans: List[ReconstructPointerPlan] = []
+    if reconstruct:
+        recon_plans = discover_reconstructable_bridges(
+            desk_profiles=desk_profiles,
+            profile_filter=(as_h.name if as_h else (from_h.name if from_h else None)),
+            repo_filter=repo_filter,
+        )
+
+    # 2. Resolve Desktop & CLI sessions to resume into Remote Control
+    picked_items: List[Tuple[str, str, str, str, ProfileHandle, Path, Optional[Path], str, str]] = []
+    # Tuple: (title, desk_sid, cli_sid, cwd, src_handle, src_jsonl, src_sub, slug, repo_name)
+    seen_cli_keys: set = set()
+
+    def _add_desk_session(ds: DeskSession) -> None:
+        src_h = handle_by_name.get(ds.profile.name)
+        if not src_h or not ds.cli_session_id:
+            return
+        tr = find_cli_transcript(ds.profile.projects_dir, ds.cli_session_id)
+        if not tr:
+            return
+        slug, jf, sub = tr
+        key = (os.path.realpath(jf), ds.cli_session_id)
+        if key in seen_cli_keys:
+            return
+        seen_cli_keys.add(key)
+        picked_items.append((ds.title, ds.session_id, ds.cli_session_id, ds.cwd, src_h, jf, sub, slug, ds.repo_name))
+
+    def _add_cli_session(cs: CliSession) -> None:
+        src_h = handle_by_name.get(cs.profile_name)
+        if not src_h:
+            return
+        key = (os.path.realpath(cs.jsonl_path), cs.cli_session_id)
+        if key in seen_cli_keys:
+            return
+        seen_cli_keys.add(key)
+        picked_items.append((cs.title, "", cs.cli_session_id, cs.cwd, src_h, cs.jsonl_path, cs.subagent_dir, cs.slug, cs.repo_name))
+
+    desk_pool_by_prof: Dict[str, List[DeskSession]] = {}
+    search_desks = [from_h.desk] if (from_h and from_h.desk) else [p for p in desk_profiles if p.account_uuid]
+    for dp in search_desks:
+        desk_pool_by_prof[dp.name] = load_sessions(dp, include_archived=True)
+
+    cli_pool: Optional[List[CliSession]] = None
+    def _get_cli_pool() -> List[CliSession]:
+        nonlocal cli_pool
+        if cli_pool is None:
+            cli_pool = discover_cli_sessions(desk_profiles, profile_filter=from_h, quick=True)
+        return cli_pool
+
+    if session_queries:
+        for q in session_queries:
+            matched_any = False
+            if not cli_only_search:
+                d_matches: List[DeskSession] = []
+                for ds_list in desk_pool_by_prof.values():
+                    d_matches.extend(match_sessions(ds_list, q))
+                if d_matches:
+                    matched_any = True
+                    # Group matches per profile so --with-children expands cleanly
+                    by_p: Dict[str, List[str]] = {}
+                    for dm in d_matches:
+                        by_p.setdefault(dm.profile.name, []).append(dm.session_id)
+                    for pn, sids in by_p.items():
+                        full_list = desk_pool_by_prof[pn]
+                        expanded = collect_subtree(full_list, sids) if with_children else [s for s in full_list if s.session_id in set(sids)]
+                        for ds in expanded:
+                            _add_desk_session(ds)
+            if not matched_any or cli_only_search:
+                cm = match_cli_sessions(_get_cli_pool(), q)
+                if cm:
+                    matched_any = True
+                    for cs in cm:
+                        _add_cli_session(cs)
+            if not matched_any:
+                raise SystemExit(f"error: no Desktop or CLI session with a local transcript matched '{q}'.")
+    elif repo_filter and not (reconstruct and reattach and not with_listener):
+        rq = repo_filter.strip().lower()
+        if not cli_only_search:
+            for ds_list in desk_pool_by_prof.values():
+                for ds in ds_list:
+                    if ds.is_archived:
+                        continue
+                    if rq in ds.repo_name.lower() or rq in ds.cwd.lower():
+                        _add_desk_session(ds)
+        for cs in _get_cli_pool():
+            if rq in cs.repo_name.lower() or rq in cs.cwd.lower():
+                _add_cli_session(cs)
+
+    units: List[AssembleUnit] = []
+    plan_warnings: List[str] = []
+
+    # 3. Build resume-rc units
+    for title, desk_sid, cli_sid, cwd, src_h, src_jsonl, src_sub, slug, repo_name in picked_items:
+        target = as_h or src_h
+        shared_pdir = (
+            src_h.projects_dir.exists()
+            and target.projects_dir.exists()
+            and os.path.realpath(src_h.projects_dir) == os.path.realpath(target.projects_dir)
+        )
+        cross_acct = bool(src_h.account_uuid and target.account_uuid and src_h.account_uuid != target.account_uuid)
+        needs_transfer = not shared_pdir
+        eff_tmode = transfer_mode if needs_transfer else ""
+        eff_cli_sid = str(uuid.uuid4()) if (needs_transfer and eff_tmode == "copy") else cli_sid
+        eff_allow_switch = allow_account_switch or (cross_acct and shared_pdir)
+        rc_name = _sanitize_rc_name(title, prefix=name_prefix)
+        use_bg = launch_mode == "bg"
+        cmd_str, argv, env_ov = _format_rc_resume_command(
+            eff_cli_sid,
+            cwd,
+            target,
+            os_name,
+            rc_name=rc_name,
+            bg=use_bg,
+            permission_mode=permission_mode,
+            allow_account_switch=eff_allow_switch,
+        )
+        needles = [n for n in (cli_sid, desk_sid) if n]
+        pids = [pid for pid, cmd in running_procs if any(n in cmd for n in needles)]
+        u_warns: List[str] = []
+        if not cwd or not Path(cwd).is_dir():
+            u_warns.append(f"CWD does not exist on disk: {cwd or '(unknown)'}")
+        if pids:
+            u_warns.append(f"session appears live (PID {pids})")
+        units.append(
+            AssembleUnit(
+                kind="resume-rc",
+                title=title,
+                rc_name=rc_name,
+                cwd=cwd,
+                repo=repo_name,
+                src_profile=src_h.name,
+                target_profile=target.name,
+                target_cli_dir=target.cli_dir,
+                session_id=desk_sid,
+                cli_session_id=cli_sid,
+                command=cmd_str,
+                argv=argv,
+                env=env_ov,
+                needs_transfer=needs_transfer,
+                transfer_mode=eff_tmode,
+                src_jsonl=src_jsonl,
+                src_sub=src_sub,
+                slug=slug,
+                new_cli_session_id=eff_cli_sid,
+                cross_account=cross_acct,
+                warnings=u_warns,
+                live_pids=pids,
+            )
+        )
+
+    # 4. Build reattach-rc units for reconstructed (and optionally existing dead) pointers
+    if reattach:
+        added_bp_paths: set = set()
+        for rp in recon_plans:
+            sid = str(rp.payload.get("sessionId") or "")
+            if not sid:
+                continue
+            target = as_h or handle_by_name.get(rp.profile_name) or all_profiles[0]
+            tmp_ptr = BridgePointer(
+                path=rp.path, slug=rp.slug, cli_profiles=[target.name],
+                primary_profile=target.name, primary_cli_dir=target.cli_dir,
+                session_id=sid, environment_id=str(rp.payload.get("environmentId") or ""),
+                source="standalone", pid=None, proc_start="", proc_start_ts_ms=None,
+                cwd=rp.cwd, machine_id=str(rp.payload.get("machineId") or ""),
+                account_uuid=str(rp.payload.get("accountUuid") or ""),
+                organization_uuid=str(rp.payload.get("organizationUuid") or ""),
+                account_email="", account_mismatch=False, live_pids=[],
+                is_worktree=rp.is_worktree, has_backups=False, raw=rp.payload,
+            )
+            cmd_str, argv, env_ov = _format_reattach_command(tmp_ptr, "session-id", os_name)
+            added_bp_paths.add(os.path.realpath(rp.path))
+            units.append(
+                AssembleUnit(
+                    kind="reattach-rc",
+                    title=f"Reattach {rp.repo_label}",
+                    rc_name=rp.repo_label,
+                    cwd=rp.cwd,
+                    repo=rp.repo_label,
+                    src_profile=rp.profile_name,
+                    target_profile=target.name,
+                    target_cli_dir=target.cli_dir,
+                    session_id=sid,
+                    cli_session_id="",
+                    command=cmd_str,
+                    argv=argv,
+                    env=env_ov,
+                    reconstruct_plan=rp,
+                    warnings=list(rp.warnings),
+                )
+            )
+        # Also include dead existing pointers matching repo_filter if requested without explicit session_queries
+        if not session_queries:
+            ptrs, _, _ = discover_bridge_pointers(profile_filter=(as_h.name if as_h else (from_h.name if from_h else None)))
+            rq = repo_filter.strip().lower()
+            for p in ptrs:
+                if p.is_live or os.path.realpath(p.path) in added_bp_paths or not p.session_id:
+                    continue
+                if rq and rq not in p.cwd.lower() and rq not in p.slug.lower() and rq not in p.repo_label.lower():
+                    continue
+                target = as_h or handle_by_name.get(p.primary_profile) or all_profiles[0]
+                eff_p = BridgePointer(**{**p.__dict__, "primary_profile": target.name, "primary_cli_dir": target.cli_dir})
+                cmd_str, argv, env_ov = _format_reattach_command(eff_p, "session-id", os_name)
+                u_warns = []
+                if p.account_mismatch:
+                    u_warns.append("accountUuid mismatch — server-side session_* IDs cannot be resumed across accounts")
+                units.append(
+                    AssembleUnit(
+                        kind="reattach-rc",
+                        title=f"Reattach {p.repo_label}",
+                        rc_name=p.repo_label,
+                        cwd=p.cwd,
+                        repo=p.repo_label,
+                        src_profile=p.primary_profile,
+                        target_profile=target.name,
+                        target_cli_dir=target.cli_dir,
+                        session_id=p.session_id,
+                        cli_session_id="",
+                        command=cmd_str,
+                        argv=argv,
+                        env=env_ov,
+                        warnings=u_warns,
+                    )
+                )
+
+    # 5. Optional hybrid persistent spawn listener (`claude remote-control --spawn ...`)
+    if with_listener:
+        target = as_h or (handle_by_name.get(units[0].target_profile) if units else None) or from_h or all_profiles[0]
+        eff_dir = ""
+        if listener_dir:
+            eff_dir = str(Path(os.path.normpath(os.path.abspath(os.path.expanduser(listener_dir)))))
+        elif units and units[0].cwd:
+            eff_dir = units[0].cwd
+        elif repo_filter and Path(os.path.expanduser(repo_filter)).is_dir():
+            eff_dir = str(Path(os.path.expanduser(repo_filter)).resolve())
+        else:
+            eff_dir = os.getcwd()
+        repo_lbl = Path(eff_dir).name or eff_dir
+        l_name = _sanitize_rc_name(f"{repo_lbl} server", prefix=name_prefix)
+        cmd_str, argv, env_ov = _format_rc_listener_command(
+            eff_dir, target, os_name, spawn=spawn_mode, capacity=capacity,
+            permission_mode=permission_mode, name=l_name,
+        )
+        u_warns = []
+        if not Path(eff_dir).is_dir():
+            u_warns.append(f"listener directory does not exist on disk: {eff_dir}")
+        units.append(
+            AssembleUnit(
+                kind="listener-rc",
+                title=f"Remote Control Server ({spawn_mode}, cap {capacity})",
+                rc_name=l_name,
+                cwd=eff_dir,
+                repo=repo_lbl,
+                src_profile=target.name,
+                target_profile=target.name,
+                target_cli_dir=target.cli_dir,
+                session_id="",
+                cli_session_id="",
+                command=cmd_str,
+                argv=argv,
+                env=env_ov,
+                warnings=u_warns,
+            )
+        )
+
+    if not units and not recon_plans:
+        raise SystemExit(
+            "error: nothing selected to assemble. Pass session ID(s)/title(s), --repo <name>, "
+            "--reconstruct, or --with-listener."
+        )
+
+    if launch_mode == "bg" and any(u.kind != "resume-rc" for u in units):
+        plan_warnings.append(
+            "`claude --bg` applies to resumed sessions; persistent listeners / reattach servers print commands (use --tmux to host everything together)."
+        )
+    for u in units:
+        for w in u.warnings:
+            plan_warnings.append(f"{u.title}: {w}")
+    for rp in recon_plans:
+        for w in rp.warnings:
+            plan_warnings.append(f"reconstruct {rp.repo_label}: {w}")
+
+    # Build copy-pasteable shell script
+    script_lines = [
+        f"# claudiply bridge assemble ({len(units)} unit(s), mode={launch_mode})",
+    ]
+    for i, u in enumerate(units, 1):
+        script_lines.append(f"# [{i}] {u.kind}: {u.title} ({u.target_profile})")
+        script_lines.append(u.command)
+    script_text = "\n".join(script_lines)
+
+    eff_target = (as_h.name if as_h else (units[0].target_profile if units else (from_h.name if from_h else all_profiles[0].name)))
+    return AssemblePlan(
+        units=units,
+        reconstruct_plans=recon_plans,
+        launch_mode=launch_mode,
+        tmux_session=tmux_session or "claudiply-rc",
+        target_profile=eff_target,
+        warnings=plan_warnings,
+        script_text=script_text,
+    )
+
+
+def execute_assemble_plan(
+    plan: AssemblePlan,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Execute disk preparations (pointer reconstruction + cross-profile transfers) and launch mode."""
+    reconstructed: List[str] = []
+    transferred: List[str] = []
+    launched: List[Dict[str, Any]] = []
+    notes: List[str] = []
+
+    # 1. Reconstruct missing/corrupt bridge-pointer.json files
+    for rp in plan.reconstruct_plans:
+        execute_reconstruct_pointer(rp)
+        reconstructed.append(f"{rp.repo_label} ({rp.source_hint}) -> {short_path(str(rp.path))}")
+
+    # 2. Cross-family transcript transfers (isolated projects/ -> target profile projects/)
+    for u in plan.units:
+        if u.kind != "resume-rc" or not u.needs_transfer or not u.src_jsonl:
+            continue
+        dst_jsonl = u.target_cli_dir / "projects" / u.slug / f"{u.new_cli_session_id}.jsonl"
+        dst_sub = u.target_cli_dir / "projects" / u.slug / u.new_cli_session_id
+        if dst_jsonl.exists() and not force:
+            raise SystemExit(
+                f"error: destination transcript already exists: {short_path(str(dst_jsonl))} (pass --force to overwrite)."
+            )
+        _copy_jsonl_rewriting_session_id(
+            u.src_jsonl,
+            dst_jsonl,
+            u.cli_session_id,
+            u.new_cli_session_id,
+            strip_bridge_sessions=u.cross_account,
+        )
+        if u.src_sub and u.src_sub.is_dir():
+            _copy_subagent_dir(
+                u.src_sub,
+                dst_sub,
+                u.cli_session_id,
+                u.new_cli_session_id,
+                strip_bridge_sessions=u.cross_account,
+            )
+        if u.transfer_mode == "move":
+            try:
+                u.src_jsonl.unlink()
+            except OSError:
+                pass
+            if u.src_sub and u.src_sub.is_dir():
+                shutil.rmtree(u.src_sub, ignore_errors=True)
+        transferred.append(f"{u.transfer_mode} {u.src_profile} -> {u.target_profile}: {u.new_cli_session_id[:8]}.jsonl")
+
+    os_name = detect_os_name()
+
+    # 3. Launch units according to launch_mode
+    if plan.launch_mode == "commands":
+        notes.append("Prepared commands/script without starting processes.")
+    elif plan.launch_mode == "tmux":
+        if os_name == "windows":
+            raise SystemExit("error: --tmux is only supported on macOS and Linux.")
+        tmux_bin = shutil.which("tmux")
+        if not tmux_bin:
+            raise SystemExit("error: 'tmux' is not installed or not on PATH.")
+        runnable = [u for u in plan.units if u.cwd and Path(u.cwd).is_dir()]
+        if len(runnable) < len(plan.units) and not force:
+            missing = [u.cwd or "(unknown)" for u in plan.units if not u.cwd or not Path(u.cwd).is_dir()]
+            raise SystemExit(f"error: working directory missing for {missing[0]} (pass --force to skip missing).")
+        if not runnable:
+            raise SystemExit("error: no units have an existing working directory to launch.")
+
+        sess_name = plan.tmux_session or "claudiply-rc"
+        has_sess = subprocess.run(
+            [tmux_bin, "has-session", "-t", sess_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+
+        # Launch listener windows first so server sits on window 0
+        ordered = sorted(runnable, key=lambda u: (0 if u.kind == "listener-rc" else 1))
+        for idx, u in enumerate(ordered):
+            base_lbl = "rc-server" if u.kind == "listener-rc" else (u.repo or u.rc_name)
+            win_name = re.sub(r"[^A-Za-z0-9_-]", "-", base_lbl)[:18] or f"rc-{idx}"
+            if idx > 0:
+                win_name = f"{win_name[:14]}-{idx}"
+            shell_cmd = (
+                f"CLAUDE_CONFIG_DIR={shlex.quote(u.env['CLAUDE_CONFIG_DIR'])} "
+                f"{' '.join(shlex.quote(a) for a in u.argv)}; "
+                f"echo EXITED $?; sleep 3600"
+            )
+            if not has_sess and idx == 0:
+                subprocess.run(
+                    [tmux_bin, "new-session", "-d", "-s", sess_name, "-n", win_name, "-c", u.cwd, shell_cmd],
+                    check=True,
+                )
+                has_sess = True
+            else:
+                subprocess.run(
+                    [tmux_bin, "new-window", "-t", sess_name, "-n", win_name, "-c", u.cwd, shell_cmd],
+                    check=True,
+                )
+            launched.append({"kind": u.kind, "title": u.title, "window": win_name, "tmux": sess_name})
+        notes.append(f"Started {len(ordered)} window(s) in tmux session '{sess_name}'. Attach with: tmux attach -t {sess_name}")
+
+    elif plan.launch_mode == "bg":
+        claude_bin = shutil.which("claude")
+        if not claude_bin:
+            raise SystemExit("error: 'claude' executable not found on PATH.")
+        for u in plan.units:
+            if u.kind != "resume-rc":
+                notes.append(f"Run manually (non-bg unit): {u.command}")
+                continue
+            if not u.cwd or not Path(u.cwd).is_dir():
+                if not force:
+                    raise SystemExit(f"error: working directory does not exist: {u.cwd or '(unknown)'}")
+                continue
+            env = {**os.environ, **u.env}
+            proc = subprocess.run(
+                [claude_bin, *u.argv[1:]],
+                cwd=u.cwd,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            if proc.returncode != 0:
+                err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                raise SystemExit(f"error: failed launching background session '{u.title}': {err_msg}")
+            out_line = (proc.stdout or "").strip().splitlines()[0] if (proc.stdout or "").strip() else "started"
+            launched.append({"kind": u.kind, "title": u.title, "output": out_line})
+        if launched:
+            notes.append(f"Started {len(launched)} background Remote Control session(s). Inspect with: claude agents")
+
+    elif plan.launch_mode == "exec":
+        if len(plan.units) != 1:
+            raise SystemExit(f"error: --exec requires exactly 1 assembled unit (got {len(plan.units)}). Use --tmux or --bg for multiple sessions.")
+        u = plan.units[0]
+        if not u.cwd or not Path(u.cwd).is_dir():
+            raise SystemExit(f"error: working directory does not exist: {u.cwd or '(unknown)'}")
+        claude_bin = shutil.which("claude")
+        if not claude_bin:
+            raise SystemExit("error: 'claude' executable not found on PATH.")
+        env = {**os.environ, **u.env}
+        rc = exec_replace(claude_bin, u.argv, env, u.cwd)
+        return {"exitCode": rc, "reconstructed": reconstructed, "transferred": transferred, "launched": launched, "notes": notes}
+
+    return {
+        "exitCode": 0,
+        "reconstructed": reconstructed,
+        "transferred": transferred,
+        "launched": launched,
+        "notes": notes,
+        "script": plan.script_text,
+    }
+
+
+def cmd_bridge_assemble(args: argparse.Namespace, desk_profiles: Optional[Sequence[DeskProfile]] = None) -> int:
+    """Reassemble Desktop/CLI sessions, reconstructed bridge pointers, and/or a persistent spawn listener into Remote Control."""
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    dp_list = list(desk_profiles) if desk_profiles is not None else discover_profiles()
+
+    launch_mode = "commands"
+    if getattr(args, "exec", False):
+        launch_mode = "exec"
+    elif getattr(args, "bg", False):
+        launch_mode = "bg"
+    elif getattr(args, "tmux", None) is not None:
+        launch_mode = "tmux"
+
+    sessions_arg = list(getattr(args, "sessions", None) or [])
+    repo_arg = str(getattr(args, "repo", "") or "")
+    reconstruct = bool(getattr(args, "reconstruct", False))
+    reattach = bool(getattr(args, "reattach", False))
+    with_listener = bool(getattr(args, "with_listener", False))
+
+    # Interactive selection when called bare on a TTY
+    if not sessions_arg and not repo_arg and not reconstruct and not with_listener:
+        if not is_tty:
+            raise SystemExit(
+                "error: specify session ID(s)/title(s), --repo <name>, --reconstruct, or --with-listener."
+            )
+        all_p = discover_all_profiles(dp_list)
+        if not all_p:
+            raise SystemExit("error: no Claude profiles found.")
+        src_p = prompt_any_profile("Which profile has the session(s) to reassemble into Remote Control?", all_p)
+        args.from_profile = src_p.name
+        if src_p.desk:
+            picked = prompt_sessions(src_p.desk, include_archived=False)
+            sessions_arg = [s.session_id for s in picked]
+        else:
+            cpool = discover_cli_sessions(dp_list, profile_filter=src_p, quick=True)
+            if not cpool:
+                raise SystemExit(f"error: no CLI sessions found in '{src_p.name}'.")
+            picked_c = prompt_cli_sessions(cpool, f"CLI sessions in {src_p.label()}", single=False)
+            sessions_arg = [c.cli_session_id for c in picked_c]
+            args.cli = True
+        with_listener = confirm("Also include a persistent `claude remote-control --spawn=worktree` listener?")
+
+    plan = build_assemble_plan(
+        desk_profiles=dp_list,
+        session_queries=sessions_arg,
+        from_profile=getattr(args, "from_profile", None),
+        as_profile=getattr(args, "as_profile", None),
+        transfer_mode=str(getattr(args, "transfer", "copy") or "copy"),
+        repo_filter=repo_arg,
+        cli_only_search=bool(getattr(args, "cli", False)),
+        with_children=bool(getattr(args, "with_children", False)),
+        reconstruct=reconstruct,
+        reattach=reattach,
+        with_listener=with_listener,
+        spawn_mode=str(getattr(args, "spawn", "worktree") or "worktree"),
+        capacity=int(getattr(args, "capacity", 32) or 32),
+        listener_dir=getattr(args, "listener_dir", None),
+        permission_mode=getattr(args, "permission_mode", None),
+        name_prefix=getattr(args, "name_prefix", None),
+        allow_account_switch=bool(getattr(args, "allow_account_switch", False)),
+        launch_mode=launch_mode,
+        tmux_session=str(getattr(args, "tmux", None) or "claudiply-rc"),
+    )
+
+    if getattr(args, "json", False) and (args.dry_run or launch_mode == "commands"):
+        out = {
+            "launchMode": plan.launch_mode,
+            "tmuxSession": plan.tmux_session,
+            "targetProfile": plan.target_profile,
+            "reconstruct": [
+                {
+                    "path": str(rp.path),
+                    "slug": rp.slug,
+                    "repo": rp.repo_label,
+                    "cwd": rp.cwd,
+                    "sourceHint": rp.source_hint,
+                    "payload": rp.payload,
+                    "warnings": rp.warnings,
+                }
+                for rp in plan.reconstruct_plans
+            ],
+            "units": [
+                {
+                    "kind": u.kind,
+                    "title": u.title,
+                    "rcName": u.rc_name,
+                    "repo": u.repo,
+                    "cwd": u.cwd,
+                    "srcProfile": u.src_profile,
+                    "targetProfile": u.target_profile,
+                    "sessionId": u.session_id,
+                    "cliSessionId": u.cli_session_id,
+                    "newCliSessionId": u.new_cli_session_id,
+                    "needsTransfer": u.needs_transfer,
+                    "transferMode": u.transfer_mode,
+                    "command": u.command,
+                    "argv": u.argv,
+                    "warnings": u.warnings,
+                }
+                for u in plan.units
+            ],
+            "warnings": plan.warnings,
+            "script": plan.script_text,
+        }
+        print(json.dumps(out, indent=2))
+        if args.dry_run:
+            return 0
+
+    if not getattr(args, "json", False):
+        print(f"\n{ST.bold(f'Plan: ASSEMBLE Remote Control Server Fleet ({len(plan.units)} unit(s), mode={plan.launch_mode})')}")
+        if plan.reconstruct_plans:
+            print(f"\n  {ST.cyan(f'Reconstruct {len(plan.reconstruct_plans)} missing/corrupt bridge-pointer.json:')}")
+            for rp in plan.reconstruct_plans:
+                sid = rp.payload.get("sessionId", "")
+                print(f"    - {ST.bold(rp.repo_label)}  {ST.dim(sid)}  ({rp.source_hint}) -> {short_path(str(rp.path))}")
+        for idx, u in enumerate(plan.units, 1):
+            tag = ST.green(u.kind) if u.kind == "resume-rc" else (ST.cyan(u.kind) if u.kind == "listener-rc" else ST.yellow(u.kind))
+            print(f"\n  [{idx}] {ST.bold(u.title)}  [{tag}]")
+            print(f"      Profile : {ST.cyan(u.target_profile)}" + (f" (from {u.src_profile}, {u.transfer_mode} transcript)" if u.needs_transfer else ""))
+            print(f"      CWD     : {short_path(u.cwd) if u.cwd else ST.red('(unknown)')}")
+            print(f"      Command : {u.command}")
+        for w in plan.warnings:
+            print(f"\n  {ST.yellow('WARNING :')} {w}")
+
+    if args.dry_run:
+        if not getattr(args, "json", False):
+            print(f"\n{ST.dim('[dry-run] No files written and no processes started.')}")
+        return 0
+
+    needs_confirm = bool(plan.reconstruct_plans or any(u.needs_transfer for u in plan.units) or plan.launch_mode != "commands")
+    if needs_confirm and not args.yes and is_tty:
+        if not confirm(f"Apply reassembly plan ({len(plan.units)} unit(s), mode={plan.launch_mode})?"):
+            print("Cancelled.")
+            return 0
+
+    res = execute_assemble_plan(plan, force=bool(getattr(args, "force", False)))
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+        return int(res.get("exitCode", 0))
+
+    for ln in res.get("reconstructed", []):
+        print(f"  {ST.green('reconstructed')} {ln}")
+    for ln in res.get("transferred", []):
+        print(f"  {ST.cyan('transferred')} {ln}")
+    for ln in res.get("notes", []):
+        print(f"\n{ST.green(ln)}")
+    if plan.launch_mode == "commands":
+        print(ST.dim("\nTip: run the commands above, or add --tmux [name], --bg, or --exec (single target) to launch directly."))
+    return int(res.get("exitCode", 0))
+
+
 def run_bridge_wizard(dry_run: bool = False, desk_profiles: Optional[Sequence[DeskProfile]] = None) -> int:
     """Interactive submenu for inspecting, rewriting, repairing, and reattaching bridge-pointer.json files."""
     os_name = detect_os_name()
@@ -7493,6 +8469,7 @@ def run_bridge_wizard(dry_run: bool = False, desk_profiles: Optional[Sequence[De
         if broken:
             print(f"  {ST.bold('4')}. Repair / restore broken Remote Control server session(s) ({len(broken)})")
         print(f"  {ST.bold('5')}. Reset an expired server pointer & rescue local transcripts")
+        print(f"  {ST.bold('6')}. Assemble Desktop/CLI sessions (+ optional spawn listener) into Remote Control")
         print(f"  {ST.bold('r')}. Refresh list")
         print(f"  {ST.bold('q')}. Back / quit")
 
@@ -7546,6 +8523,17 @@ def run_bridge_wizard(dry_run: bool = False, desk_profiles: Optional[Sequence[De
                 dry_run=dry_run, yes=False, force=False, json=False,
             )
             cmd_bridge_repair(ns, desk_profiles=dp_list)
+            continue
+
+        if choice in ("6", "assemble", "serve", "fleet"):
+            ns = argparse.Namespace(
+                sessions=[], from_profile=None, as_profile=None, transfer="copy",
+                repo="", cli=False, with_children=True, reconstruct=False, reattach=False,
+                with_listener=False, spawn="worktree", capacity=32, listener_dir=None,
+                permission_mode=None, name_prefix=None, allow_account_switch=False,
+                tmux=None, bg=False, exec=False, json=False, dry_run=dry_run, yes=False, force=False,
+            )
+            cmd_bridge_assemble(ns, desk_profiles=desk_profiles)
             continue
 
         if (choice in ("2", "reattach", "attach") or (choice == "3" and dead_count)) and pointers:
@@ -7646,6 +8634,8 @@ def cmd_bridge(args: argparse.Namespace, desk_profiles: Optional[Sequence[DeskPr
         return cmd_bridge_reattach(args)
     if action in ("repair", "restore", "heal", "fix"):
         return cmd_bridge_repair(args, desk_profiles=desk_profiles)
+    if action in ("assemble", "serve", "fleet"):
+        return cmd_bridge_assemble(args, desk_profiles=desk_profiles)
     raise SystemExit(f"error: unknown bridge subcommand '{action}'.")
 
 
@@ -8358,6 +9348,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_bf.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview repair plan without modifying files")
     p_bf.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
     p_bf.add_argument("-f", "--force", action="store_true", help="Proceed even if pointer appears live")
+
+    p_bas = b_sub.add_parser(
+        "assemble",
+        aliases=["serve", "fleet"],
+        help="Reassemble Desktop/CLI sessions, reconstructed pointers, and/or a persistent spawn listener into Remote Control",
+    )
+    p_bas.add_argument("sessions", nargs="*", help="Desktop or CLI session ID prefix(es) or title substring(s) to reassemble")
+    p_bas.add_argument("-p", "--from", dest="from_profile", default=None, help="Filter source profile")
+    p_bas.add_argument("--as", dest="as_profile", default=None, help="Host Remote Control under this profile (auto-transfers isolated transcripts)")
+    p_bas.add_argument("--transfer", choices=["copy", "move"], default="copy", help="Transfer mode when --as crosses isolated projects/ families (default: copy)")
+    p_bas.add_argument("-r", "--repo", default="", help="Select sessions matching this repo path or name substring")
+    p_bas.add_argument("--cli", action="store_true", help="Match Claude Code CLI transcripts directly")
+    p_bas.add_argument("--with-children", action="store_true", help="Include full parent-child descendant subtrees of matched Desktop sessions")
+    p_bas.add_argument("--reconstruct", action="store_true", help="Scan & rebuild missing/corrupt bridge-pointer.json from backups, .jsonl bridge-session records, or Desktop metadata")
+    p_bas.add_argument("--reattach", action="store_true", help="Include reattach units for reconstructed and dead bridge-pointer.json servers")
+    p_bas.add_argument("--with-listener", action="store_true", help="Include a persistent `claude remote-control --spawn ...` server listener alongside resumed sessions")
+    p_bas.add_argument("--spawn", choices=["worktree", "same-dir", "session"], default="worktree", help="Spawn mode for --with-listener (default: worktree)")
+    p_bas.add_argument("--capacity", type=int, default=32, help="Max concurrent sessions for --with-listener (default: 32)")
+    p_bas.add_argument("--listener-dir", default=None, help="Working directory for --with-listener (defaults to first session's repo CWD)")
+    p_bas.add_argument("--permission-mode", choices=["acceptEdits", "auto", "bypassPermissions", "default", "dontAsk", "plan"], default=None, help="Permission mode for launched sessions")
+    p_bas.add_argument("--name-prefix", default=None, help="Prefix for Remote Control session display names")
+    p_bas.add_argument("--allow-account-switch", action="store_true", help="Pass --allow-account-switch when resuming across accounts")
+    p_bas.add_argument("--tmux", nargs="?", const="claudiply-rc", default=None, metavar="SESSION", help="Launch assembled fleet in a detached tmux session (default: claudiply-rc)")
+    p_bas.add_argument("--bg", action="store_true", help="Launch resumed sessions as Claude background agents (`claude --bg`)")
+    p_bas.add_argument("--exec", action="store_true", help="Replace current terminal with the single assembled Remote Control session")
+    p_bas.add_argument("--json", action="store_true", help="Output plan / execution result as JSON")
+    p_bas.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview plan & commands without writing or launching")
+    p_bas.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+    p_bas.add_argument("-f", "--force", action="store_true", help="Proceed even if sessions appear live or overwrite conflicts")
 
     p_doc = sub.add_parser("doctor", aliases=["check"], help="Check for broken links, ENOTDIR symlink traps, and launcher issues")
     p_doc.add_argument("--strict", action="store_true", help="Exit non-zero on warnings as well as errors")
