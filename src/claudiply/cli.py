@@ -5838,7 +5838,7 @@ def inspect_profile_links(
                         if rp_other == self_rp:
                             continue
                         cand = Path(rp_other) / item
-                        if cand.is_file():
+                        if cand.is_file() and not cand.is_symlink():
                             cst = cand.stat()
                             if cst.st_ino and cst.st_ino == st.st_ino and cst.st_dev == st.st_dev:
                                 state = "linked"

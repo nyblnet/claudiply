@@ -573,10 +573,28 @@ def handle_action(
             if pa_name == pb_name:
                 return {"ok": False, "error": "Choose two different profiles to sync."}
             pa, pb = desk_by_name[pa_name], desk_by_name[pb_name]
-            a2b, b2a = core._sync_sessions_once(pa, pb, dry_run=not execute)
-            summary = f"SYNC {pa.name} <-> {pb.name} ({a2b} -> {pb.name}, {b2a} -> {pa.name})"
-            details = [f"{pa.name} -> {pb.name}: {a2b} update(s)", f"{pb.name} -> {pa.name}: {b2a} update(s)"]
-            return {"ok": True, "summary": summary, "message": f"Completed: {summary}", "details": details, "warnings": [], "count": a2b + b2a}
+            a2b, b2a, notes_copied = core._sync_sessions_once(pa, pb, dry_run=not execute)
+            n_a2b, n_b2a = len(a2b), len(b2a)
+            summary = f"SYNC {pa.name} <-> {pb.name} ({n_a2b} -> {pb.name}, {n_b2a} -> {pa.name})"
+            details: List[str] = []
+            for act, sid, title in a2b[:20]:
+                verb = "copy" if act == "add" else "update"
+                details.append(f"{verb} {pa.name} -> {pb.name}: {title} ({sid[:14]})")
+            for act, sid, title in b2a[:20]:
+                verb = "copy" if act == "add" else "update"
+                details.append(f"{verb} {pb.name} -> {pa.name}: {title} ({sid[:14]})")
+            if notes_copied:
+                details.append(f"copy {notes_copied} side-session note file(s)")
+            if not details:
+                details.append(f"{pa.name} and {pb.name} are already in sync (0 updates).")
+            return {
+                "ok": True,
+                "summary": summary,
+                "message": f"Completed: {summary}",
+                "details": details,
+                "warnings": [],
+                "count": n_a2b + n_b2a,
+            }
 
         # 5. Remote Control bridge repair / reset
         if action == "bridge-repair":

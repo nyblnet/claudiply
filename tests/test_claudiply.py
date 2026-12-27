@@ -1337,12 +1337,19 @@ class ClaudiplyTestCase(unittest.TestCase):
                 self.assertEqual(c_lk, 200, f"link-profile failed: {d_lk}")
                 self.assertTrue(cli_mod.is_dir_link(self.tmp / ".claude-webprof" / "projects"))
 
-                # Verify /api/state exposes link matrix & linkedBase
+                # Verify /api/state exposes link matrix & linkedBase (and base owner isn't falsely marked linked)
                 st_c2, st_d2 = _req("GET", "/api/state")
                 self.assertEqual(st_c2, 200)
                 wp_state = next(p for p in st_d2["profiles"] if p["name"] == "webprof")
+                def_state = next(p for p in st_d2["profiles"] if p["name"] == "default")
                 self.assertEqual(wp_state["linkedBase"], "default")
+                self.assertIsNone(def_state["linkedBase"])
                 self.assertTrue(any(x["item"] == "projects" and x["state"] == "linked" for x in wp_state["links"]))
+
+                # Verify Web API two-way sync dry-run plan unpacks cleanly
+                c_sync, d_sync = _req("POST", "/api/plan", {"action": "sync", "profileA": "work", "profileB": "work2"})
+                self.assertEqual(c_sync, 200, f"sync plan failed: {d_sync}")
+                self.assertTrue(d_sync["ok"])
 
                 # Unlink back to standalone
                 c_ul, d_ul = _req("POST", "/api/execute", {
