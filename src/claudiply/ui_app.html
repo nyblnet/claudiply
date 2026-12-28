@@ -605,6 +605,34 @@ input[type="text"]:focus, input[type="search"]:focus, select:focus {
 .launcher-pill:hover { border-color: var(--cyan-border); color: var(--text); background: var(--bg-3); }
 .launcher-pill.copied { border-color: var(--green-border); background: var(--green-soft); color: var(--green); }
 .prof-card-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border); }
+.prof-color-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; box-shadow: 0 0 8px currentColor; }
+.quickstart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 780px) { .quickstart-grid { grid-template-columns: 1fr; } }
+.preset-card {
+  text-align: left; align-items: flex-start; justify-content: flex-start; flex-direction: column; gap: 5px;
+  padding: 14px 16px; border-radius: 14px; background: var(--card); border: 1px solid var(--border);
+  box-shadow: var(--specular), var(--shadow-sm); width: 100%; white-space: normal;
+}
+.preset-card:hover { border-color: var(--accent-border); background: var(--card-hover); transform: translateY(-1px); }
+.preset-card.active { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent-border), var(--specular); }
+.preset-card-title { font-family: var(--display); font-weight: 650; font-size: 13.5px; color: var(--text); display: inline-flex; align-items: center; gap: 7px; }
+.preset-card-desc { font-size: 11.8px; color: var(--muted); font-weight: 400; line-height: 1.4; }
+.color-swatches { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.swatch-btn {
+  width: 26px; height: 26px; padding: 0; border-radius: 99px; border: 2px solid transparent; box-shadow: none;
+  display: inline-grid; place-items: center; transition: transform .14s var(--ease-spring), border-color .14s;
+}
+.swatch-btn:hover { transform: scale(1.12); background: transparent; }
+.swatch-btn.active { border-color: var(--text); transform: scale(1.1); }
+.swatch-dot { width: 16px; height: 16px; border-radius: 50%; display: block; }
+.activation-box {
+  padding: 10px 12px; border-radius: 10px; background: var(--amber-soft); border: 1px solid var(--amber-border);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.path-banner {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 9px 14px; border-radius: 12px;
+  background: var(--bg-2); border: 1px solid var(--amber-border); font-size: 12px; color: var(--text-2);
+}
 
 .lane-add {
   flex: 0 0 245px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
@@ -674,7 +702,7 @@ input[type="text"]:focus, input[type="search"]:focus, select:focus {
 
 /* Spring Modals & Color-Coded Dry-Run Plan */
 .modal-bg {
-  position: fixed; inset: 0; background: rgba(4, 5, 8, 0.64); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  position: fixed; inset: 0; background: rgba(4, 5, 8, 0.72); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
   display: flex; align-items: center; justify-content: center; z-index: 100; padding: 18px;
   animation: fadeIn .16s ease-out both;
 }
@@ -788,6 +816,7 @@ input[type="text"]:focus, input[type="search"]:focus, select:focus {
       </svg>
       <span class="brand-name">claudiply</span>
       <span class="ver" id="verLabel"></span>
+      <span class="badge amber hidden" id="demoBadge" title="Disposable demo sandbox — click, drag, sync, and create profiles safely; vanishes on exit">DEMO</span>
     </div>
 
     <nav class="nav-seg" id="navSeg" role="tablist" aria-label="Workbench views">
@@ -865,6 +894,10 @@ input[type="text"]:focus, input[type="search"]:focus, select:focus {
         <input type="checkbox" id="chkChildren" checked onchange="toggleWithChildren(this.checked)">
         Include children
       </label>
+      <button class="sm" onclick="openExternalImportModal('codex')" title="Import an OpenAI Codex CLI or Antigravity (agy) session into Claude">
+        <svg class="ico ico-sm" viewBox="0 0 16 16"><path d="M8 2.5v7.5M5.2 7.2L8 10l2.8-2.8M2.5 11.5v1.3A1.2 1.2 0 0 0 3.7 14h8.6a1.2 1.2 0 0 0 1.2-1.2v-1.3"/></svg>
+        <span>Import Codex / AGY</span>
+      </button>
     </div>
 
     <div class="ctx-group hidden" id="ctxGraphGroup">
@@ -1016,6 +1049,8 @@ const ICONS = {
   board: '<rect x="1.8" y="2.5" width="3.4" height="11" rx="1"/><rect x="6.3" y="2.5" width="3.4" height="7.5" rx="1"/><rect x="10.8" y="2.5" width="3.4" height="9.5" rx="1"/>',
   graph: '<circle cx="3.5" cy="8" r="1.8"/><circle cx="12.5" cy="4" r="1.8"/><circle cx="12.5" cy="12" r="1.8"/><path d="M5.2 7.2L10.8 4.8M5.2 8.8L10.8 11.2"/>',
   grid: '<rect x="2" y="2.5" width="5" height="5" rx="1.2"/><rect x="9" y="2.5" width="5" height="5" rx="1.2"/><rect x="2" y="9" width="5" height="4.5" rx="1.2"/><rect x="9" y="9" width="5" height="4.5" rx="1.2"/>',
+  play: '<polygon points="5,3.2 13,8 5,12.8"/>',
+  appIcon: '<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.8"/><circle cx="10.8" cy="10.8" r="2.2"/>',
 };
 function ico(name, cls = "") {
   return `<svg class="ico ${cls}" viewBox="0 0 16 16" aria-hidden="true">${ICONS[name] || ""}</svg>`;
@@ -1158,6 +1193,7 @@ function buildCmdkCatalog() {
     { sec: "Actions", icon: "link", title: "Link or Unlink Profile", sub: "Share config & projects/ or split standalone", run: () => openLinkProfileModal() },
     { sec: "Actions", icon: "sync", title: "Sync Desktop Sessions", sub: "Two-way sidebar sync across Desktop profiles", run: () => openSyncModal() },
     { sec: "Actions", icon: "radio", title: "Assemble Remote Control Server Fleet", sub: "Resume sessions into Remote Control + reconstruct pointers + spawn listener", run: () => openAssembleModal() },
+    { sec: "Actions", icon: "layers", title: "Import from Codex CLI / Antigravity (agy)", sub: "Convert an OpenAI Codex or Antigravity conversation into Claude Desktop & CLI", run: () => openExternalImportModal("codex") },
     { sec: "Actions", icon: "shield", title: "Open Doctor Diagnostics", sub: "Inspect symlinks, launchers, and health checks", run: () => openDoctorModal() },
     { sec: "Actions", icon: "sun", title: "Toggle Light / Dark Theme", sub: "Switch between Obsidian Atelier and Warm Alabaster", run: () => toggleTheme() },
     { sec: "Actions", icon: "refresh", title: "Refresh Workspace from Disk", sub: "Reload profiles, sessions, and bridges", run: () => loadState() },
@@ -1172,6 +1208,24 @@ function buildCmdkCatalog() {
       sub: `${p.email || p.cliDir} · ${p.isCliOnly ? "CLI only" : p.activeSessions + " active"}`,
       run: () => { setView("profiles"); setTimeout(() => pulseProfileCard(p.name), 60); },
     });
+    if (p.hasDesktopDir) {
+      items.push({
+        sec: "Actions",
+        icon: "play",
+        title: `Launch ${p.name} Desktop`,
+        sub: `Open Claude Desktop window for ${p.name}`,
+        run: () => launchDesktopProfile(p.name),
+      });
+    }
+    if (p.canInstallIcon) {
+      items.push({
+        sec: "Actions",
+        icon: "appIcon",
+        title: `${p.hasAppIcon ? "Update" : "Install"} OS App Icon for ${p.name}`,
+        sub: `Create clickable color-badged Dock / Spotlight / Start Menu launcher`,
+        run: () => openInstallIconModal(p.name, p.badgeColor),
+      });
+    }
   }
   for (const [prof, tree] of Object.entries(STATE.desktopTrees || {})) {
     for (const n of tree.nodes || []) {
@@ -1305,6 +1359,7 @@ async function loadState() {
   try {
     STATE = await apiGet("/api/state?archived=" + (SHOW_ARCHIVED ? "1" : "0"));
     document.getElementById("verLabel").textContent = "v" + STATE.version;
+    document.getElementById("demoBadge")?.classList.toggle("hidden", !STATE.demoMode);
     const sc = document.getElementById("cmdkShortcutLabel");
     if (sc) sc.textContent = STATE.os === "macos" ? "⌘K" : "Ctrl K";
 
@@ -1492,12 +1547,30 @@ function renderProfiles() {
     const launchers = [p.cliLauncher, p.deskLauncher].filter(Boolean);
     const launchHtml = launchers.length
       ? launchers.map(l => `<button class="launcher-pill" title="Copy launcher command" onclick="copyLauncher(this, ${jsArg(l)})">${ico("copy", "ico-sm")}<span>${esc(l)}</span></button>`).join("")
-      : `<span style="color:var(--faint);font-size:11.5px;font-family:var(--mono);">no wrapper scripts</span>`;
+      : `<button class="launcher-pill" title="Works even without PATH wrappers" onclick="copyLauncher(this, ${jsArg(`claudiply run ${p.name}`)})">${ico("copy", "ico-sm")}<span>claudiply run ${esc(p.name)}</span></button>`;
+
+    const activationHtml = (!p.isSignedIn && p.hasDesktopDir) ? `
+      <div class="activation-box">
+        <div style="font-size:12px;font-weight:600;color:var(--amber);">Finish Setup — 2 Quick Steps</div>
+        <div style="font-size:11.5px;color:var(--text-2);line-height:1.4;">1. Launch Claude Desktop and sign into your second Claude account.<br>2. Click <strong>Check Sign-In</strong> to activate session sync &amp; moves.</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="primary sm" onclick="launchDesktopProfile(${jsArg(p.name)})">${ico("play", "ico-sm")}Launch Desktop to Sign In</button>
+          <button class="sm" onclick="loadState()">${ico("refresh", "ico-sm")}Check Sign-In</button>
+        </div>
+      </div>
+    ` : "";
+
+    const appIconChip = p.canInstallIcon
+      ? (p.hasAppIcon
+          ? `<button class="launcher-pill" style="border-color:var(--green-border);color:var(--green);" title="Installed at ${esc(p.appIconPath || '')} — click to customize badge color" onclick="openInstallIconModal(${jsArg(p.name)}, ${jsArg(p.badgeColor || 'terracotta')})">${ico("appIcon", "ico-sm")}<span>App Icon</span>${ico("check", "ico-sm")}</button>`
+          : `<button class="launcher-pill" title="Install clickable OS App Icon (Dock / Spotlight / Start Menu)" onclick="openInstallIconModal(${jsArg(p.name)}, ${jsArg(p.badgeColor || 'terracotta')})">${ico("appIcon", "ico-sm")}<span>+ App Icon</span></button>`)
+      : "";
 
     return `
       <article class="prof-card" data-prof-name="${esc(p.name)}" style="animation-delay:${delay}ms;">
         <div class="prof-card-top">
           <div class="prof-card-name">
+            <span class="prof-color-dot" style="background:${esc(p.badgeHex || 'var(--accent)')};color:${esc(p.badgeHex || 'var(--accent)')};" title="Badge color: ${esc(p.badgeColor || 'terracotta')}"></span>
             ${ico(p.isCliOnly ? "terminal" : "desktop")}
             <span>${esc(p.name)}</span>
           </div>
@@ -1508,9 +1581,11 @@ function renderProfiles() {
           </div>
         </div>
 
+        ${activationHtml}
+
         <div class="kv">
           <span class="k">Account</span>
-          <span class="v sans" title="${esc(p.email || '')}">${esc(p.email || (p.isSignedIn ? (p.accountUuid || "").slice(0, 8) + "…" : "Not signed in yet"))}</span>
+          <span class="v sans" title="${esc(p.email || '')}">${esc(p.email || (p.isSignedIn ? (p.accountUuid || "").slice(0, 8) + "…" : "Waiting for first sign-in"))}</span>
           <span class="k">CLI dir</span>
           <span class="v" title="${esc(p.cliDir)}">${esc(p.cliDir)}</span>
           ${p.deskDir ? `<span class="k">Desktop</span><span class="v" title="${esc(p.deskDir)}">${esc(p.deskDir)}</span>` : ""}
@@ -1523,12 +1598,13 @@ function renderProfiles() {
         </div>
 
         <div>
-          <div class="sec-micro">Launchers</div>
-          <div class="launcher-row">${launchHtml}</div>
+          <div class="sec-micro">Launchers &amp; App Icon</div>
+          <div class="launcher-row">${launchHtml}${appIconChip}</div>
         </div>
 
         <div class="prof-card-acts">
-          <button class="sm" onclick="openNewProfileModal(${jsArg(p.name)})">${ico("plus", "ico-sm")}Map from ${esc(p.name)}</button>
+          ${p.hasDesktopDir ? `<button class="${p.isSignedIn ? 'primary ' : ''}sm" onclick="launchDesktopProfile(${jsArg(p.name)})" title="Launch Claude Desktop for ${esc(p.name)}">${ico("play", "ico-sm")}Launch</button>` : ""}
+          <button class="sm" onclick="openNewProfileModal(${jsArg(p.name)}, 'shared')">${ico("plus", "ico-sm")}Map from ${esc(p.name)}</button>
           ${p.canLink ? `<button class="sm" onclick="openLinkProfileModal(${jsArg(p.name)}, ${jsArg(p.linkedBase || '')})">${ico(p.linkedBase ? "unlink" : "link", "ico-sm")}${p.linkedBase ? "Relink / Unlink" : "Link Base"}</button>` : ""}
           ${p.hasSymlinkedSessions ? `<button class="sm danger" onclick="planAndConfirm({action:'unshare', profile:${jsArg(p.name)}, copySessions:true})">${ico("wrench", "ico-sm")}Unshare</button>` : ""}
           ${p.canRemove ? `<button class="sm ghost" style="margin-left:auto;color:var(--red);" onclick="openRemoveProfileModal(${jsArg(p.name)})" title="Remove profile ${esc(p.name)}">${ico("trash", "ico-sm")}Remove</button>` : ""}
@@ -1584,13 +1660,42 @@ function renderProfiles() {
     </section>
   `;
 
+  const firstRunHtml = totalProfs <= 1 ? `
+    <section class="family-box" style="border-color:var(--accent-border);">
+      <div class="family-hdr">
+        <span class="badge accent">${ico("plus", "ico-sm")}Quick Start</span>
+        <span class="family-title">Add your second Claude account in 15 seconds</span>
+        <span style="color:var(--muted);font-size:12px;">Creates isolated OAuth login + clickable OS App Icon (Dock / Spotlight / Start Menu)</span>
+      </div>
+      <div class="quickstart-grid">
+        <button class="preset-card" onclick="openNewProfileModal('default', 'shared')">
+          <span class="preset-card-title">${ico("layers")}Backup / 2nd Account (Shared Setup)</span>
+          <span class="preset-card-desc">Hit a 5-hour usage cap? Keep your exact <code>CLAUDE.md</code>, skills, plugins, and projects — just sign into a second Claude login.</span>
+        </button>
+        <button class="preset-card" onclick="openNewProfileModal(null, 'isolated')">
+          <span class="preset-card-title">${ico("shield")}Work / Personal Sandbox (Isolated)</span>
+          <span class="preset-card-desc">Keep work and personal projects, chat history, skills, and MCP servers completely separate from each other.</span>
+        </button>
+      </div>
+    </section>
+  ` : "";
+
+  const pathTipHtml = (STATE.pathStatus && !STATE.pathStatus.onPath && totalProfs > 1 && !window._DISMISSED_PATH_TIP) ? `
+    <div class="path-banner">
+      ${ico("alert")}
+      <span><strong>${esc(STATE.pathStatus.binDir)}</strong> isn't on your shell PATH yet — click <strong>Launch</strong> on any card (or run <code>claudiply open &lt;name&gt;</code>), or add it once:</span>
+      <button class="sm" onclick="copyLauncher(this, ${jsArg(STATE.pathStatus.fixCommand)})">${ico("copy", "ico-sm")}<span>Copy PATH fix</span></button>
+      <button class="ghost icon-btn" style="width:24px;height:24px;margin-left:auto;" onclick="window._DISMISSED_PATH_TIP=true; renderProfiles();" title="Dismiss">${ico("x", "ico-sm")}</button>
+    </div>
+  ` : "";
+
   el.innerHTML = `
     <div class="prof-container">
       <div class="prof-hero">
         <div>
           <div class="eyebrow">${ico("layers", "ico-sm")}Workspace Topology</div>
           <h1>Claude Profiles &amp; Shared Families</h1>
-          <p>Orchestrate multi-account CLI and Desktop profiles, inspect live config link matrices, sync sidebars, and isolate OAuth credentials safely.</p>
+          <p>Launch multi-account Claude CLI and Desktop profiles side-by-side with color-badged OS app icons, shared config matrices, and safe sidebar sync.</p>
         </div>
         <div class="prof-hero-acts">
           <button class="primary" onclick="openNewProfileModal()">${ico("plus")}Create Profile</button>
@@ -1598,6 +1703,9 @@ function renderProfiles() {
           <button onclick="openSyncModal()">${ico("sync")}Sync Sidebars</button>
         </div>
       </div>
+
+      ${pathTipHtml}
+      ${firstRunHtml}
 
       <div class="bento-strip">
         <div class="bento-card" style="animation-delay:0ms;">
@@ -2345,7 +2453,8 @@ function renderInspector() {
           <button class="sm" onclick="openSingleTransfer('copy','desk','${esc(FOCUSED.profile)}','${esc(n.sessionId)}')">${ico("copy", "ico-sm")}Copy / Clone…</button>
           <button class="sm" onclick="openRelocateModal('desktop',${jsArg(FOCUSED.profile)},${jsArg([n.sessionId])},${jsArg(n.cwd)})">${ico("folder", "ico-sm")}Relocate CWD…</button>
           <button class="sm" onclick="openReparentModal(${jsArg(FOCUSED.profile)},${jsArg(n.sessionId)})">${ico("branch", "ico-sm")}Reparent</button>
-          ${n.hasTranscript ? `<button class="full sm" onclick="openAssembleModal({sessionIds:${jsArg([n.sessionId])}, fromProfile:${jsArg(FOCUSED.profile)}, cwd:${jsArg(n.cwd)}, withChildren:${subIds.length > 1 ? 'true' : 'false'}, label:${jsArg(n.title)}})">${ico("radio", "ico-sm")}Reassemble into Remote Control…</button>` : ""}
+          ${n.hasTranscript ? `<button class="sm" onclick="openAssembleModal({sessionIds:${jsArg([n.sessionId])}, fromProfile:${jsArg(FOCUSED.profile)}, cwd:${jsArg(n.cwd)}, withChildren:${subIds.length > 1 ? 'true' : 'false'}, label:${jsArg(n.title)}})">${ico("radio", "ico-sm")}Remote Control…</button>` : ""}
+          ${n.hasTranscript ? `<button class="sm" onclick="openExportModal('desktop',${jsArg(FOCUSED.profile)},${jsArg(n.sessionId)},${jsArg(n.title)})">${ico("arrowR", "ico-sm")}Export Codex/AGY…</button>` : ""}
           ${subIds.length > 1 ? `<button class="full sm" onclick="selectSubtree('${esc(FOCUSED.profile)}','${esc(n.sessionId)}')">${ico("layers", "ico-sm")}Select Full Subtree (${subIds.length} sessions)</button>` : ""}
         </div>
       </div>
@@ -2356,7 +2465,7 @@ function renderInspector() {
           <span class="k">Desktop ID</span><span class="v">${esc(n.sessionId)}</span>
           <span class="k">CLI ID</span><span class="v">${esc(n.cliSessionId || "(none)")}</span>
           <span class="k">Repo / CWD</span><span class="v">${esc(n.shortCwd || "-")}</span>
-          <span class="k">Updated</span><span class="v sans num">${esc(n.age)} · ${n.completedTurns} turns</span>
+          <span class="k">Updated</span><span class="v sans num">${esc(n.age)} · ${n.completedTurns} turn${n.completedTurns === 1 ? "" : "s"}</span>
           <span class="k">Model</span><span class="v">${esc(n.model || "-")}</span>
           <span class="k">Transcript</span><span class="v">${esc(n.transcriptSize || "missing")}${n.hasSubagents ? " + subagents" : ""}</span>
           ${n.worktreeLeases.length ? `<span class="k">Worktree</span><span class="v">${esc(n.worktreeLeases.join(", "))}</span>` : ""}
@@ -2406,6 +2515,7 @@ function renderInspector() {
           <button class="sm" onclick="openSingleTransfer('copy','cli','${esc(s.profile)}','${esc(s.cliSessionId)}','cli')">${ico("copy", "ico-sm")}Clone CLI…</button>
           <button class="sm" onclick="openRelocateModal('cli',${jsArg(s.profile)},${jsArg([s.cliSessionId])},${jsArg(s.cwd)})">${ico("folder", "ico-sm")}Relocate…</button>
           <button class="sm" onclick="openAssembleModal({sessionIds:${jsArg([s.cliSessionId])}, fromProfile:${jsArg(s.profile)}, cliOnly:true, cwd:${jsArg(s.cwd)}, label:${jsArg(s.title)}})">${ico("radio", "ico-sm")}Remote Control…</button>
+          <button class="full sm" onclick="openExportModal('cli',${jsArg(s.profile)},${jsArg(s.cliSessionId)},${jsArg(s.title)})">${ico("arrowR", "ico-sm")}Export → Codex CLI / Antigravity / Markdown…</button>
         </div>
       </div>
       <div class="insp-sec">
@@ -2582,17 +2692,18 @@ async function executePending() {
     return;
   }
   SELECTED.clear();
-  if (payload.action === "bridge-assemble" && res.script) {
+  if (res.script && (payload.action === "bridge-assemble" || payload.action === "export-session" || payload.action === "import-external")) {
     const notesHtml = (res.notes || []).map(n => `<div class="plan-line pl-add">${esc(n)}</div>`).join("");
+    const doneTitle = payload.action === "export-session" ? "Session Exported" : payload.action === "import-external" ? "External Session Imported" : "Remote Control Fleet Ready";
     openModal(
-      "Remote Control Fleet Ready",
+      doneTitle,
       `
         <div style="font-family:var(--display);font-size:14px;font-weight:650;">${esc(res.summary)}</div>
         ${notesHtml ? `<div class="plan-list">${notesHtml}</div>` : ""}
-        <div class="sec-micro">Commands / Script</div>
-        <div class="code-box" style="max-height:200px;overflow:auto;">${esc(res.script)}</div>
+        <div class="sec-micro">Command / Handoff Output</div>
+        <div class="code-box" style="max-height:220px;overflow:auto;">${esc(res.script)}</div>
       `,
-      `<button class="sm" onclick="copyLauncher(this, ${jsArg(res.script)})">${ico("copy", "ico-sm")}<span>Copy Script</span></button>
+      `<button class="sm" onclick="copyLauncher(this, ${jsArg(res.script)})">${ico("copy", "ico-sm")}<span>Copy Output</span></button>
        <button class="primary" onclick="closeModal()">Done</button>`
     );
   } else {
@@ -2734,35 +2845,105 @@ function openSyncModal() {
   );
 }
 
-function openNewProfileModal(defaultBase = null) {
+function renderColorSwatches(prefix, selectedColor) {
+  const palette = (STATE && STATE.badgeColors) || {
+    terracotta: "#e57b48", cyan: "#42c9d8", emerald: "#3ecf8e",
+    violet: "#a78bfa", amber: "#f5b841", rose: "#f26d85",
+  };
+  return `<div class="color-swatches" id="${esc(prefix)}Swatches" data-color="${esc(selectedColor)}">` +
+    Object.entries(palette).map(([cname, hex]) =>
+      `<button type="button" class="swatch-btn ${cname === selectedColor ? "active" : ""}" title="${esc(cname)}" onclick="pickSwatch(${jsArg(prefix)}, ${jsArg(cname)})"><span class="swatch-dot" style="background:${esc(hex)};"></span></button>`
+    ).join("") + `</div>`;
+}
+function pickSwatch(prefix, color) {
+  const wrap = document.getElementById(prefix + "Swatches");
+  if (!wrap) return;
+  wrap.dataset.color = color;
+  wrap.querySelectorAll(".swatch-btn").forEach(b => b.classList.toggle("active", b.title === color));
+}
+function selectNewProfPreset(mode) {
+  window._NEW_PROF_PRESET = mode;
+  document.getElementById("presetSharedBtn")?.classList.toggle("active", mode === "shared");
+  document.getElementById("presetIsoBtn")?.classList.toggle("active", mode === "isolated");
+  document.getElementById("rowNewProfBase")?.classList.toggle("hidden", mode === "isolated");
+  document.getElementById("rowNewDeskCfg")?.classList.toggle("hidden", mode === "isolated");
+}
+
+function openNewProfileModal(defaultBase = null, preset = null) {
+  const isIso = preset === "isolated";
+  window._NEW_PROF_PRESET = isIso ? "isolated" : "shared";
   const existing = STATE.profiles.map(p => `<option value="${esc(p.name)}" ${defaultBase === p.name ? "selected" : ""}>${esc(p.name)} — ${esc(p.email || p.cliDir)}</option>`).join("");
+  const iconHint = STATE.os === "macos" ? "Dock & Spotlight (.app)" : STATE.os === "windows" ? "Start Menu shortcut (.lnk)" : "App Launcher (.desktop)";
+  const defColor = isIso ? "violet" : "cyan";
   openModal(
     "Create New Claude Profile",
     `
-      <div class="form-row">
-        <label>Profile name (e.g. work2, personal, sandbox)</label>
-        <input id="inpNewProfName" type="text" placeholder="work2" autofocus>
+      <div class="quickstart-grid" style="gap:8px;">
+        <button type="button" id="presetSharedBtn" class="preset-card ${isIso ? "" : "active"}" style="padding:10px 12px;" onclick="selectNewProfPreset('shared')">
+          <span class="preset-card-title">${ico("layers", "ico-sm")}Shared Setup</span>
+          <span class="preset-card-desc">Same CLAUDE.md, skills, plugins &amp; projects · fresh login &amp; usage cap.</span>
+        </button>
+        <button type="button" id="presetIsoBtn" class="preset-card ${isIso ? "active" : ""}" style="padding:10px 12px;" onclick="selectNewProfPreset('isolated')">
+          <span class="preset-card-title">${ico("shield", "ico-sm")}Isolated Sandbox</span>
+          <span class="preset-card-desc">Completely separate projects, chat history &amp; settings.</span>
+        </button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div class="form-row">
+          <label>Profile name</label>
+          <input id="inpNewProfName" type="text" placeholder="${isIso ? "personal" : "work2"}" autofocus>
+        </div>
+        <div class="form-row">
+          <label>Profile type</label>
+          <select id="selNewProfType" onchange="document.getElementById('rowNewAppIcon').classList.toggle('hidden', this.value === 'cli-only')">
+            <option value="both">CLI + Claude Desktop (recommended)</option>
+            <option value="cli-only">Claude Code CLI only (skip Desktop)</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row ${isIso ? "hidden" : ""}" id="rowNewProfBase">
+        <label>Share config &amp; projects with</label>
+        <select id="selNewProfBase">${existing}</select>
       </div>
       <div class="form-row">
-        <label>Config &amp; projects mapping</label>
-        <select id="selNewProfBase" onchange="document.getElementById('newProfHint').textContent = this.value === '__standalone__' ? 'Completely isolated profile (no shared skills, plugins, or projects).' : 'Shares CLAUDE.md, settings.json, skills, plugins, history, and projects with ' + this.value + ' while keeping OAuth login & usage limits separate.'">
-          ${existing}
-          <option value="__standalone__">Standalone (completely isolated — no shared links)</option>
-        </select>
-        <div id="newProfHint" style="font-size:11.5px;color:var(--muted);margin-top:2px;">Shares CLAUDE.md, settings.json, skills, plugins, history, and projects while keeping OAuth login &amp; usage limits separate.</div>
+        <label>App icon &amp; card badge color</label>
+        ${renderColorSwatches("newProf", defColor)}
       </div>
-      <div class="form-row">
-        <label>Profile type</label>
-        <select id="selNewProfType">
-          <option value="both">CLI + Claude Desktop (recommended)</option>
-          <option value="cli-only">Claude Code CLI only (skip Desktop)</option>
-        </select>
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        <label id="rowNewAppIcon" class="toggle-chip on"><input type="checkbox" id="chkNewAppIcon" checked> Create clickable OS App Icon — ${esc(iconHint)}</label>
+        <label id="rowNewDeskCfg" class="toggle-chip on ${isIso ? "hidden" : ""}"><input type="checkbox" id="chkNewDeskCfg" checked> Seed Desktop preferences &amp; MCP config from base profile</label>
+        <label class="toggle-chip on"><input type="checkbox" id="chkNewBin" checked> Create CLI &amp; Desktop terminal commands (claude-&lt;name&gt;)</label>
       </div>
-      <label class="toggle-chip on"><input type="checkbox" id="chkNewDeskCfg" checked> Seed claude_desktop_config.json from base Desktop profile</label>
-      <label class="toggle-chip on"><input type="checkbox" id="chkNewBin" checked> Create launcher scripts (claude-&lt;name&gt;, claude-desk-&lt;name&gt;)</label>
     `,
     `<button onclick="closeModal()">Cancel</button>
      <button class="primary" onclick="submitNewProfileModal()">Preview Plan →</button>`
+  );
+}
+
+async function launchDesktopProfile(profName) {
+  const res = await apiPost("/api/execute", { action: "launch-profile", profile: profName });
+  if (!res.ok) {
+    toast(res.error || "Failed to launch Desktop", true);
+    return;
+  }
+  toast(res.message || `Launched Claude Desktop for '${profName}'`);
+}
+
+function openInstallIconModal(profName, curColor = "terracotta") {
+  const where = STATE.os === "macos" ? "~/Applications (Spotlight & Dock)" : STATE.os === "windows" ? "Start Menu Programs (.lnk)" : "~/.local/share/applications (.desktop)";
+  openModal(
+    `OS App Icon — ${profName}`,
+    `
+      <div style="color:var(--muted);font-size:12.5px;line-height:1.5;">
+        Creates a clickable <strong>Claude (${esc(profName)})</strong> launcher in <code>${esc(where)}</code> with a color-badged icon so you can tell profiles apart at a glance in your Dock, Spotlight, or Start Menu.
+      </div>
+      <div class="form-row">
+        <label>Choose icon badge color</label>
+        ${renderColorSwatches("instIcon", curColor || "terracotta")}
+      </div>
+    `,
+    `<button onclick="closeModal()">Cancel</button>
+     <button class="primary" onclick="planAndConfirm({action:'install-icon', profile:${jsArg(profName)}, color: document.getElementById('instIconSwatches')?.dataset.color || 'terracotta'})">Preview Install →</button>`
   );
 }
 
@@ -2812,15 +2993,18 @@ function submitLinkProfileModal() {
 
 function submitNewProfileModal() {
   const name = document.getElementById("inpNewProfName").value.trim();
-  const baseVal = document.getElementById("selNewProfBase").value;
-  const standalone = baseVal === "__standalone__" || !baseVal;
+  const standalone = window._NEW_PROF_PRESET === "isolated";
+  const baseVal = document.getElementById("selNewProfBase")?.value || "";
   const cliOnly = document.getElementById("selNewProfType").value === "cli-only";
+  const color = document.getElementById("newProfSwatches")?.dataset.color || "cyan";
   planAndConfirm({
     action: "new-profile",
     name,
-    standalone,
+    standalone: standalone || !baseVal,
     baseProfile: standalone ? null : baseVal,
     cliOnly,
+    color,
+    noAppIcon: cliOnly || !document.getElementById("chkNewAppIcon")?.checked,
     noDeskConfig: !document.getElementById("chkNewDeskCfg").checked,
     noBin: !document.getElementById("chkNewBin").checked,
   });
@@ -2980,6 +3164,113 @@ function submitAssembleModal() {
     permissionMode: document.getElementById("selAsmPerm").value || null,
     launchMode,
     tmuxSession: (document.getElementById("inpAsmTmux")?.value || "claudiply-rc").trim(),
+  });
+}
+
+function openExportModal(srcKind, srcProfile, sessionId, title) {
+  openModal(
+    `Export / Handoff — ${title}`,
+    `
+      <div style="color:var(--muted);font-size:12.5px;line-height:1.5;">
+        Convert this Claude conversation via the Canonical Session IR into a native <strong>OpenAI Codex CLI</strong> rollout (resumable with <code>codex resume</code>), an <strong>Antigravity (agy)</strong> handoff, or portable <strong>Markdown</strong>.
+      </div>
+      <div class="form-row">
+        <label>Target harness / format</label>
+        <select id="selExpTarget" onchange="document.getElementById('rowExpLive').classList.toggle('hidden', this.value !== 'agy')">
+          <option value="codex">OpenAI Codex CLI (~/.codex/sessions rollout JSONL)</option>
+          <option value="agy">Antigravity / agy (Handoff artifact + optional live conversation)</option>
+          <option value="markdown">Portable Markdown (.md handoff preview)</option>
+        </select>
+      </div>
+      <label class="toggle-chip on"><input type="checkbox" id="chkExpTools" checked> Include compact tool-call summaries ([Tools used: ...])</label>
+      <label id="rowExpLive" class="toggle-chip hidden"><input type="checkbox" id="chkExpLive"> Also create live Antigravity conversation (when ANTIGRAVITY_LS_ADDRESS is active)</label>
+    `,
+    `<button onclick="closeModal()">Cancel</button>
+     <button class="primary" onclick="planAndConfirm({action:'export-session', srcKind:${jsArg(srcKind)}, srcProfile:${jsArg(srcProfile)}, sessionId:${jsArg(sessionId)}, toHarness:document.getElementById('selExpTarget').value, includeTools:document.getElementById('chkExpTools').checked, live:Boolean(document.getElementById('chkExpLive')?.checked)})">Preview Export →</button>`
+  );
+}
+
+function openExternalImportModal(defaultSrc = "codex") {
+  const profOpts = STATE.profiles.map(p => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.email || p.cliDir)})</option>`).join("");
+  openModal(
+    "Import from Codex CLI / Antigravity (agy)",
+    `
+      <div style="color:var(--muted);font-size:12.5px;line-height:1.5;">
+        Discover local <strong>OpenAI Codex CLI</strong> rollouts or <strong>Antigravity</strong> transcripts and import them directly into Claude Desktop &amp; CLI with full conversation turns and tool summaries.
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div class="form-row">
+          <label>Source harness</label>
+          <select id="selExtSrc" onchange="loadExternalImportList(this.value)">
+            <option value="codex" ${defaultSrc === "codex" ? "selected" : ""}>OpenAI Codex CLI (~/.codex)</option>
+            <option value="agy" ${defaultSrc === "agy" ? "selected" : ""}>Antigravity / agy (~/.gemini/antigravity)</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label>Target Claude profile</label>
+          <select id="selExtDst">${profOpts}</select>
+        </div>
+      </div>
+      <div class="form-row">
+        <label>Select session to import</label>
+        <select id="selExtSession" onchange="onExtSessionChange()"><option value="">Loading sessions…</option></select>
+      </div>
+      <div class="form-row">
+        <label>Working directory CWD (optional override)</label>
+        <input id="inpExtCwd" type="text" placeholder="Auto-detected from session">
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        <label class="toggle-chip on"><input type="checkbox" id="chkExtDesk" checked> Also add to Claude Desktop sidebar (when target is signed in)</label>
+        <label class="toggle-chip on"><input type="checkbox" id="chkExtTools" checked> Preserve compact tool-call summaries</label>
+      </div>
+    `,
+    `<button onclick="closeModal()">Cancel</button>
+     <button class="primary" onclick="submitExternalImport()">Preview Import →</button>`
+  );
+  loadExternalImportList(defaultSrc);
+}
+
+async function loadExternalImportList(src) {
+  const sel = document.getElementById("selExtSession");
+  if (!sel) return;
+  sel.innerHTML = `<option value="">Scanning ${esc(src)} sessions…</option>`;
+  try {
+    const data = await apiGet("/api/external?source=" + encodeURIComponent(src));
+    window._EXT_SESSIONS = data.sessions || [];
+    if (!window._EXT_SESSIONS.length) {
+      sel.innerHTML = `<option value="">(no ${esc(src)} sessions found)</option>`;
+      return;
+    }
+    sel.innerHTML = window._EXT_SESSIONS.map((s, i) =>
+      `<option value="${i}">${esc(s.title)} · ${esc(s.repo)} · ${esc(s.age)} (${esc(s.shortId)})</option>`
+    ).join("");
+    onExtSessionChange();
+  } catch (e) {
+    sel.innerHTML = `<option value="">Error: ${esc(e.message)}</option>`;
+  }
+}
+
+function onExtSessionChange() {
+  const sel = document.getElementById("selExtSession");
+  const cwdEl = document.getElementById("inpExtCwd");
+  const idx = parseInt(sel?.value || "", 10);
+  const item = Number.isFinite(idx) ? (window._EXT_SESSIONS || [])[idx] : null;
+  if (cwdEl && item) cwdEl.value = item.cwd || "";
+}
+
+function submitExternalImport() {
+  const sel = document.getElementById("selExtSession");
+  const idx = parseInt(sel?.value || "", 10);
+  const item = Number.isFinite(idx) ? (window._EXT_SESSIONS || [])[idx] : null;
+  if (!item) { toast("Select an external session to import.", true); return; }
+  planAndConfirm({
+    action: "import-external",
+    fromHarness: document.getElementById("selExtSrc").value,
+    path: item.path,
+    dstProfile: document.getElementById("selExtDst").value,
+    cwd: document.getElementById("inpExtCwd").value.trim() || null,
+    toDesktop: Boolean(document.getElementById("chkExtDesk")?.checked),
+    includeTools: Boolean(document.getElementById("chkExtTools")?.checked),
   });
 }
 

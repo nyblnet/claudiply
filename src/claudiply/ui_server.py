@@ -175,6 +175,11 @@ def build_ui_state(
                     linked_base = lk_item["ownerProfile"]
                     break
 
+        b_color = core.profile_badge_color(h.name, h.desk.desk_dir if h.desk else None)
+        b_hex = core.PROFILE_BADGE_COLORS[b_color][3]
+        icon_cand = core.app_icon_path_for_profile(h.name, os_name) if h.name != "default" else None
+        has_icon = bool(icon_cand and (icon_cand.exists() or icon_cand.is_symlink()))
+
         profiles_out.append({
             "name": h.name,
             "label": h.label(),
@@ -184,6 +189,11 @@ def build_ui_state(
             "hasSymlinkedSessions": bool(h.desk and h.desk.sessions_dir and core.is_dir_link(h.desk.sessions_dir)),
             "canRemove": h.name != "default",
             "canLink": h.name != "default",
+            "canInstallIcon": bool(h.desk is not None and h.name != "default"),
+            "hasAppIcon": has_icon,
+            "appIconPath": core.short_path(str(icon_cand)) if has_icon and icon_cand else None,
+            "badgeColor": b_color,
+            "badgeHex": b_hex,
             "hasCli": h.cli_dir.is_dir(),
             "isCliOnly": h.is_cli_only,
             "email": h.email or None,
@@ -317,13 +327,34 @@ def build_ui_state(
 
     repos_sorted = sorted(repo_map.values(), key=lambda x: (-x["count"], x["name"].lower()))
 
+    bin_dir = core.default_bin_dir(os_name)
+    path_entries = {
+        os.path.normcase(os.path.normpath(os.path.expanduser(p)))
+        for p in os.environ.get("PATH", "").split(os.pathsep)
+        if p
+    }
+    on_path = os.path.normcase(os.path.normpath(str(bin_dir))) in path_entries
+    bin_short = core.short_path(str(bin_dir))
+    if os_name == "windows":
+        path_fix = f'setx PATH "%PATH%;{bin_dir}"'
+    else:
+        rc_file = "~/.zshrc" if os_name == "macos" else "~/.bashrc"
+        path_fix = f'echo \'export PATH="{bin_short.replace("~", "$HOME")}:$PATH"\' >> {rc_file}'
+
     return {
         "version": core.__version__,
         "os": os_name,
+        "demoMode": os.environ.get("CLAUDIPLY_DEMO") == "1",
         "capabilities": {
             "tmux": bool(os_name != "windows" and core.shutil.which("tmux")),
             "claude": bool(core.shutil.which("claude")),
         },
+        "pathStatus": {
+            "binDir": bin_short,
+            "onPath": on_path,
+            "fixCommand": path_fix,
+        },
+        "badgeColors": {k: v[3] for k, v in core.PROFILE_BADGE_COLORS.items()},
         "profiles": profiles_out,
         "desktopTrees": desktop_trees,
         "cliSessions": cli_out,
@@ -727,7 +758,10 @@ def handle_action(
             cli_only = bool(body.get("cliOnly", False))
             no_desk_cfg = bool(body.get("noDeskConfig", False))
             no_bin = bool(body.get("noBin", False))
+            no_app_icon = bool(body.get("noAppIcon", False))
             bin_dir_raw = body.get("binDir")
+            app_dir_raw = body.get("appDir")
+            badge_col = body.get("color") or None
             if not name:
                 return {"ok": False, "error": "Enter a name for the new profile (e.g. work2, personal)."}
             if not standalone and not base_profile:
@@ -742,6 +776,9 @@ def handle_action(
                 no_desk_config=no_desk_cfg,
                 bin_dir=Path(bin_dir_raw) if bin_dir_raw else None,
                 no_bin=no_bin,
+                color=badge_col,
+                no_app_icon=no_app_icon,
+                app_dir=Path(app_dir_raw) if app_dir_raw else None,
                 os_override=None,
                 desk_root=desk_root,
                 dry_run=not execute,
@@ -763,6 +800,73 @@ def handle_action(
                 "warnings": [],
                 "count": 1,
             }
+
+        # 6b. Install / update clickable OS App Icon for a Desktop profile
+        if action == "install-icon":
+            prof_name = str(body.get("profile") or "").strip()
+            if not prof_name:
+                return {"ok": False, "error": "Choose a secondary profile to install an app icon for."}
+            app_dir_raw = body.get("appDir")
+            bin_dir_raw = body.get("binDir")
+            ns = argparse.Namespace(
+                profile=prof_name,
+                color=body.get("color") or None,
+                bin_dir=Path(bin_dir_raw) if bin_dir_raw else None,
+                app_dir=Path(app_dir_raw) if app_dir_raw else None,
+                os_override=None,
+                desk_root=desk_root,
+                dry_run=not execute,
+                yes=True,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                core.cmd_install_icon(ns, desk_profiles)
+            out_lines = [_strip_ansi(ln).rstrip() for ln in buf.getvalue().splitlines() if ln.strip()]
+            summary = f"INSTALL OS App Icon for '{prof_name}'"
+            return {
+                "ok": True,
+                "summary": summary,
+                "message": f"Installed clickable OS app icon for '{prof_name}'.",
+                "details": out_lines[:20],
+                "warnings": [],
+                "count": 1,
+            }
+
+        # 6c. One-click Launch Claude Desktop for a profile
+        if action == "launch-profile":
+            prof_name = str(body.get("profile") or "").strip()
+            if prof_name not in handle_by_name:
+                return {"ok": False, "error": f"Unknown profile: {prof_name}"}
+            h = handle_by_name[prof_name]
+            summary = f"LAUNCH Claude Desktop ({h.name})"
+            os_name = core.detect_os_name()
+            desk_dir = h.desk.desk_dir if h.desk else core.desk_dir_for_name(os_name, h.name, desk_root)
+            desk_cli_dir = core._resolve_desktop_config_dir(h.cli_dir)
+            details = [
+                f"Profile     : {h.name}",
+                f"Desktop dir : {core.short_path(str(desk_dir))}",
+                f"Config env  : CLAUDE_CONFIG_DIR={core.short_path(str(desk_cli_dir))}",
+            ]
+            if execute:
+                if os.environ.get("CLAUDIPLY_DEMO") == "1":
+                    return {
+                        "ok": True,
+                        "summary": summary,
+                        "message": f"[Demo] Simulated launch for '{h.name}' (real Claude Desktop is not opened in --demo mode).",
+                        "details": details,
+                        "warnings": [],
+                        "count": 1,
+                    }
+                cmd_s = core.launch_profile_desktop(h, os_name=os_name, desk_root=desk_root)
+                return {
+                    "ok": True,
+                    "summary": summary,
+                    "message": f"Launched Claude Desktop for '{h.name}'.",
+                    "details": details + [f"Command     : {cmd_s}"],
+                    "warnings": [],
+                    "count": 1,
+                }
+            return {"ok": True, "summary": summary, "details": details, "warnings": [], "count": 1}
 
         # 7. Remove secondary profile (safely unlinks symlinks/junctions first)
         if action == "remove-profile":
@@ -866,6 +970,136 @@ def handle_action(
                 "count": 1,
             }
 
+        # 10. Cross-harness export (Claude -> Codex CLI / Antigravity / Markdown)
+        if action == "export-session":
+            interop = core._import_sibling_module("interop")
+            src_kind = str(body.get("srcKind") or "desktop")
+            src_prof = str(body.get("srcProfile") or "")
+            sid = str(body.get("sessionId") or "")
+            to_h = interop._normalize_harness(str(body.get("toHarness") or "codex"))
+            include_tools = bool(body.get("includeTools", True))
+            push_live = bool(body.get("live", False))
+            codex_home = Path(os.path.expanduser(str(body["codexHome"]))) if body.get("codexHome") else None
+            out_path = Path(os.path.expanduser(str(body["outPath"]))) if body.get("outPath") else None
+
+            if src_prof not in handle_by_name:
+                return {"ok": False, "error": f"Unknown source profile: {src_prof}"}
+            src_h = handle_by_name[src_prof]
+            jsonl_path: Optional[Path] = None
+            title = ""
+            cwd = ""
+            if src_kind == "desktop":
+                if not src_h.desk:
+                    return {"ok": False, "error": "Source is not a Desktop profile."}
+                ds = next((s for s in core.load_sessions(src_h.desk, include_archived=True) if s.session_id == sid), None)
+                if not ds or not ds.cli_session_id:
+                    return {"ok": False, "error": "Desktop session or CLI transcript not found."}
+                tr = core.find_cli_transcript(src_h.desk.projects_dir, ds.cli_session_id)
+                if not tr:
+                    return {"ok": False, "error": "Local CLI transcript missing for this Desktop session."}
+                jsonl_path, title, cwd = tr[1], ds.title, ds.cwd
+            else:
+                all_cli = core.discover_cli_sessions(desk_profiles, quick=True)
+                cs = next((c for c in all_cli if c.cli_session_id == sid), None)
+                if not cs:
+                    return {"ok": False, "error": "CLI session not found."}
+                jsonl_path, title, cwd = cs.jsonl_path, cs.title, cs.cwd
+
+            canon = interop.read_claude_session(jsonl_path, title_override=title, cwd_override=cwd)
+            summary = f"EXPORT '{canon.title}' -> {to_h.upper()} ({len(canon.turns)} turn(s))"
+            details = [
+                f"create {to_h} session from Claude {src_prof} ({canon.source_id[:8]})",
+                f"CWD: {core.short_path(canon.cwd) if canon.cwd else '(unspecified)'} · {len(canon.turns)} turn(s)",
+            ]
+            if not execute:
+                md_preview = interop.render_markdown_handoff(canon, include_tools=include_tools) if to_h in ("agy", "markdown") else None
+                return {"ok": True, "summary": summary, "details": details, "warnings": [], "script": md_preview, "count": 1}
+
+            if to_h == "codex":
+                dst, csid, rcmd = interop.write_codex_session(canon, codex_home=codex_home, out_path=out_path, include_tools=include_tools)
+                return {
+                    "ok": True,
+                    "summary": summary,
+                    "message": f"Exported to Codex CLI ({csid[:8]}).",
+                    "details": details + [f"wrote {core.short_path(str(dst))}"],
+                    "notes": [f"Resume in Codex CLI: {rcmd}"],
+                    "script": rcmd,
+                    "path": str(dst),
+                    "codexSessionId": csid,
+                    "count": 1,
+                }
+            if to_h == "agy":
+                res = interop.write_agy_handoff(canon, out_path=out_path, push_live=push_live, include_tools=include_tools)
+                notes = [f"Saved Antigravity handoff: {core.short_path(str(res['path']))}"]
+                if res["liveNote"]:
+                    notes.append(res["liveNote"])
+                return {
+                    "ok": True,
+                    "summary": summary,
+                    "message": notes[-1],
+                    "details": details + notes,
+                    "notes": notes,
+                    "script": res["markdown"],
+                    "path": str(res["path"]),
+                    "conversationId": res["conversationId"],
+                    "count": 1,
+                }
+            md = interop.render_markdown_handoff(canon, include_tools=include_tools)
+            return {
+                "ok": True,
+                "summary": summary,
+                "message": "Generated Markdown handoff.",
+                "details": details,
+                "notes": ["Copy the Markdown handoff below."],
+                "script": md,
+                "count": 1,
+            }
+
+        # 11. Cross-harness import (Codex CLI / Antigravity -> Claude Desktop & CLI)
+        if action == "import-external":
+            interop = core._import_sibling_module("interop")
+            harness = interop._normalize_harness(str(body.get("fromHarness") or "codex"))
+            src_path_raw = str(body.get("path") or "").strip()
+            dst_prof = str(body.get("dstProfile") or "default").strip()
+            to_desk = bool(body.get("toDesktop", True))
+            cwd_ov = str(body.get("cwd") or "").strip() or None
+            title_ov = str(body.get("title") or "").strip() or None
+            include_tools = bool(body.get("includeTools", True))
+
+            if dst_prof not in handle_by_name:
+                return {"ok": False, "error": f"Unknown target Claude profile: {dst_prof}"}
+            src_path = Path(os.path.expanduser(src_path_raw))
+            if not src_path.is_file():
+                return {"ok": False, "error": f"External transcript file not found: {src_path_raw}"}
+            target_h = handle_by_name[dst_prof]
+            eff_to_desk = to_desk and bool(target_h.desk and target_h.desk.sessions_dir)
+            canon = interop.read_codex_session(src_path) if harness == "codex" else interop.read_agy_session(src_path)
+            eff_cwd = cwd_ov or canon.cwd or os.getcwd()
+            eff_title = title_ov or canon.title
+            summary = f"IMPORT {harness.upper()} '{eff_title}' -> Claude ({target_h.name})"
+            details = [
+                f"import {len(canon.turns)} turn(s) from {harness} ({canon.source_id[:8]})",
+                f"create Claude CLI transcript under {target_h.name} ({core.short_path(eff_cwd)})",
+            ]
+            if eff_to_desk:
+                details.append(f"create Claude Desktop sidebar entry in {target_h.name}")
+            if not execute:
+                return {"ok": True, "summary": summary, "details": details, "warnings": [], "count": 1}
+            res = interop.write_claude_session(
+                canon, target_h, to_desktop=eff_to_desk, cwd_override=eff_cwd, title_override=eff_title, include_tools=include_tools
+            )
+            return {
+                "ok": True,
+                "summary": summary,
+                "message": f"Imported '{res['title']}' into Claude ({target_h.name}).",
+                "details": details + [f"Resume: {res['resumeCommand']}"],
+                "notes": [f"Resume in Claude Code CLI: {res['resumeCommand']}"],
+                "script": res["resumeCommand"],
+                "cliSessionId": res["cliSessionId"],
+                "deskSessionId": res["deskSessionId"],
+                "count": 1,
+            }
+
         return {"ok": False, "error": f"Unknown action: {action}"}
 
     except SystemExit as exc:
@@ -953,6 +1187,36 @@ def create_ui_server(
                 self._send_json({"ok": True, **state})
                 return
 
+            if parsed.path == "/api/external":
+                if not self._check_token():
+                    self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                src = (qs.get("source") or ["codex"])[0]
+                interop = core._import_sibling_module("interop")
+                try:
+                    items = interop.discover_external_sessions(src, limit=60)
+                    out = [
+                        {
+                            "harness": it.harness,
+                            "sessionId": it.session_id,
+                            "shortId": it.short_id,
+                            "path": str(it.path),
+                            "title": it.title,
+                            "cwd": it.cwd,
+                            "shortCwd": core.short_path(it.cwd) if it.cwd else "",
+                            "repo": it.repo,
+                            "gitBranch": it.git_branch,
+                            "model": it.model,
+                            "age": it.age,
+                            "size": it.size_label,
+                        }
+                        for it in items
+                    ]
+                    self._send_json({"ok": True, "source": src, "sessions": out})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
             self.send_response(HTTPStatus.NOT_FOUND)
             self.end_headers()
 
@@ -996,9 +1260,11 @@ def run_ui_server(
     open_browser: bool = True,
 ) -> int:
     srv, url, _ = create_ui_server(desk_root=desk_root, host=host, port=port)
-    print(f"\n{core.ST.bold('claudiply Web Workbench')} {core.ST.dim(f'v{core.__version__}')}")
-    print(f"  URL  : {core.ST.cyan(url)}")
-    print(core.ST.dim("  Bound to localhost with a per-session token. Press Ctrl+C (or Stop Server in UI) to exit.\n"))
+    print(f"\n{core.ST.bold('claudiply Web Workbench')} {core.ST.dim(f'v{core.__version__}')}", flush=True)
+    if os.environ.get("CLAUDIPLY_DEMO") == "1":
+        print(f"  Mode : {core.ST.yellow('DEMO SANDBOX')} {core.ST.dim('(disposable temp workspace — real ~/.claude is untouched)')}", flush=True)
+    print(f"  URL  : {core.ST.cyan(url)}", flush=True)
+    print(core.ST.dim("  Bound to localhost with a per-session token. Press Ctrl+C (or Stop Server in UI) to exit.\n"), flush=True)
     if open_browser:
         threading.Timer(0.25, lambda: webbrowser.open(url)).start()
     try:

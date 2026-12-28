@@ -29,11 +29,13 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -5335,6 +5337,829 @@ def _unroll_base_item(base_dir: Path, item: str) -> Path:
     return cand
 
 
+PROFILE_BADGE_COLORS: Dict[str, Tuple[int, int, int, str]] = {
+    "terracotta": (229, 123, 72, "#e57b48"),
+    "cyan": (66, 201, 216, "#42c9d8"),
+    "emerald": (62, 207, 142, "#3ecf8e"),
+    "violet": (167, 139, 250, "#a78bfa"),
+    "amber": (245, 184, 65, "#f5b841"),
+    "rose": (242, 109, 133, "#f26d85"),
+}
+
+_GLYPHS_5X7: Dict[str, Tuple[str, ...]] = {
+    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
+    "C": ("01110", "10001", "10000", "10000", "10000", "10001", "01110"),
+    "D": ("11110", "10001", "10001", "10001", "10001", "10001", "11110"),
+    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
+    "F": ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
+    "G": ("01110", "10001", "10000", "10111", "10001", "10001", "01110"),
+    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
+    "J": ("00111", "00010", "00010", "00010", "10010", "10010", "01100"),
+    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
+    "L": ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
+    "M": ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
+    "N": ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
+    "O": ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
+    "Q": ("01110", "10001", "10001", "10001", "10101", "10010", "01101"),
+    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
+    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
+    "T": ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
+    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "V": ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
+    "W": ("10001", "10001", "10001", "10101", "10101", "11011", "10001"),
+    "X": ("10001", "10001", "01010", "00100", "01010", "10001", "10001"),
+    "Y": ("10001", "10001", "01010", "00100", "00100", "00100", "00100"),
+    "Z": ("11111", "00001", "00010", "00100", "01000", "10000", "11111"),
+    "0": ("01110", "10011", "10101", "10101", "11001", "10001", "01110"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("01110", "10001", "00001", "00110", "01000", "10000", "11111"),
+    "3": ("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
+    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
+    "6": ("01110", "10000", "11110", "10001", "10001", "10001", "01110"),
+    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+    "9": ("01110", "10001", "10001", "01111", "00001", "00001", "01110"),
+}
+
+
+def profile_badge_color(name: str, desk_dir: Optional[Path] = None) -> str:
+    """Return saved badge color name for profile, or a deterministic curated palette color."""
+    if desk_dir:
+        meta = load_json_safe(desk_dir / ".claudiply-meta.json")
+        if isinstance(meta, dict):
+            col = str(meta.get("badgeColor") or "").lower()
+            if col in PROFILE_BADGE_COLORS:
+                return col
+    if name == "default":
+        return "terracotta"
+    keys = list(PROFILE_BADGE_COLORS.keys())
+    h = sum((i + 1) * ord(ch) for i, ch in enumerate(name)) % len(keys)
+    return keys[h]
+
+
+def save_profile_badge_color(desk_dir: Path, color: str) -> None:
+    if color not in PROFILE_BADGE_COLORS:
+        return
+    desk_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    meta_path = desk_dir / ".claudiply-meta.json"
+    cur = load_json_safe(meta_path) or {}
+    cur["badgeColor"] = color
+    atomic_write_json(meta_path, cur, indent=2, mode=0o600)
+
+
+def _profile_badge_monogram(name: str) -> str:
+    """Pick 1-2 crisp uppercase badge chars (e.g. 'work2' -> 'W2', 'personal' -> 'P')."""
+    clean = re.sub(r"[^A-Za-z0-9]", "", name).upper()
+    if not clean:
+        return "C"
+    if len(clean) >= 2 and clean[-1].isdigit() and not clean[0].isdigit():
+        return clean[0] + clean[-1]
+    return clean[0]
+
+
+def _encode_png_rgba(w: int, h: int, rgba: bytearray) -> bytes:
+    """Encode raw RGBA bytes into a valid PNG (zero external dependencies)."""
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    stride = w * 4
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)  # filter type 0 (None)
+        row_start = y * stride
+        raw.extend(rgba[row_start : row_start + stride])
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(raw), level=6))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _pack_icns_png(png_256: bytes) -> bytes:
+    """Wrap a 256x256 PNG inside a valid Apple .icns file (ic08 chunk)."""
+    body = b"ic08" + struct.pack(">I", len(png_256) + 8) + png_256
+    return b"icns" + struct.pack(">I", len(body) + 8) + body
+
+
+def _pack_ico_png(png_256: bytes) -> bytes:
+    """Wrap a 256x256 PNG inside a valid Windows .ico container."""
+    header = struct.pack("<HHH", 0, 1, 1)
+    entry = struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(png_256), 22)
+    return header + entry + png_256
+
+
+def _extract_macos_claude_rgba(size: int = 256) -> Optional[bytearray]:
+    """Extract Claude.app's real icon into raw RGBA via built-in macOS `sips`, if available."""
+    if sys.platform != "darwin" or not shutil.which("sips"):
+        return None
+    res_dir = Path("/Applications/Claude.app/Contents/Resources")
+    if not res_dir.is_dir():
+        return None
+    icns = res_dir / "electron.icns"
+    if not icns.is_file():
+        cands = sorted(res_dir.glob("*.icns"))
+        if not cands:
+            return None
+        icns = cands[0]
+    tmp_bmp: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix="claudiply-ico-", suffix=".bmp")
+        os.close(fd)
+        tmp_bmp = Path(tmp_name)
+        proc = subprocess.run(
+            ["sips", "-s", "format", "bmp", "-z", str(size), str(size), str(icns), "--out", str(tmp_bmp)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if proc.returncode != 0 or not tmp_bmp.is_file():
+            return None
+        data = tmp_bmp.read_bytes()
+        if len(data) < 54 or data[:2] != b"BM":
+            return None
+        px_off = struct.unpack_from("<I", data, 10)[0]
+        bw, bh = struct.unpack_from("<ii", data, 18)
+        bpp = struct.unpack_from("<H", data, 28)[0]
+        comp = struct.unpack_from("<I", data, 30)[0]
+        top_down = bh < 0
+        bh = abs(bh)
+        if bw != size or bh != size or bpp not in (24, 32) or comp not in (0, 3):
+            return None
+        out = bytearray(size * size * 4)
+        bytes_per_px = bpp // 8
+        row_stride = ((size * bytes_per_px + 3) // 4) * 4
+        if px_off + row_stride * size > len(data):
+            return None
+        alpha_ff = bytes([255]) * size
+        for y in range(size):
+            src_y = y if top_down else (size - 1 - y)
+            s_off = px_off + src_y * row_stride
+            row = data[s_off : s_off + size * bytes_per_px]
+            d_off = y * size * 4
+            out[d_off : d_off + size * 4 : 4] = row[2::bytes_per_px]
+            out[d_off + 1 : d_off + size * 4 : 4] = row[1::bytes_per_px]
+            out[d_off + 2 : d_off + size * 4 : 4] = row[0::bytes_per_px]
+            out[d_off + 3 : d_off + size * 4 : 4] = row[3::4] if bytes_per_px == 4 else alpha_ff
+        return out
+    except Exception:
+        return None
+    finally:
+        if tmp_bmp and tmp_bmp.exists():
+            try:
+                tmp_bmp.unlink()
+            except OSError:
+                pass
+
+
+def _render_profile_icon_png(name: str, color: str, use_host_claude: bool = False) -> bytes:
+    """Render a crisp 256x256 badged PNG icon using fast scanline slices (zero external dependencies)."""
+    import math
+
+    size = 256
+    cr, cg, cb, _ = PROFILE_BADGE_COLORS.get(color, PROFILE_BADGE_COLORS["terracotta"])
+    mono = _profile_badge_monogram(name)
+    rgba = _extract_macos_claude_rgba(size) if use_host_claude else None
+
+    if rgba is None:
+        rgba = bytearray(size * size * 4)
+        margin, rad = 18, 48
+        x0, y0, x1, y1 = margin, margin, size - margin - 1, size - margin - 1
+        cx, cy = size // 2, size // 2
+        accent_px = bytes([229, 123, 72, 255])
+        inner_px = bytes([78, 52, 46, 255])
+        for y in range(y0, y1 + 1):
+            ry = max(y0 + rad - y, 0, y - (y1 - rad))
+            inset = rad - math.isqrt(rad * rad - ry * ry) if ry > 0 else 0
+            xl, xr = x0 + inset, x1 - inset
+            t = y / size
+            bg_px = bytes([int(28 - 10 * t), int(30 - 10 * t), int(38 - 10 * t), 255])
+            row_off = y * size * 4
+            rgba[row_off + xl * 4 : row_off + (xr + 1) * 4] = bg_px * (xr - xl + 1)
+            # Crisp geometric terracotta prism diamond
+            dy_c = abs(y - cy)
+            if dy_c < 78:
+                span_o = 78 - dy_c
+                ox0, ox1 = max(xl, cx - span_o), min(xr, cx + span_o)
+                rgba[row_off + ox0 * 4 : row_off + (ox1 + 1) * 4] = accent_px * (ox1 - ox0 + 1)
+                if dy_c < 54:
+                    span_i = 54 - dy_c
+                    ix0, ix1 = max(xl, cx - span_i), min(xr, cx + span_i)
+                    rgba[row_off + ix0 * 4 : row_off + (ix1 + 1) * 4] = inner_px * (ix1 - ix0 + 1)
+
+    # Stamp circular colored badge with crisp dark cutout halo via scanline chord spans
+    bcx, bcy = 186, 186
+    halo_px = bytes([15, 16, 20, 255])
+    badge_px = bytes([cr, cg, cb, 255])
+    for r, px in ((60, halo_px), (51, badge_px)):
+        r2 = r * r
+        for dy in range(-r, r + 1):
+            py = bcy + dy
+            if not (0 <= py < size):
+                continue
+            dx = math.isqrt(r2 - dy * dy)
+            xl, xr = max(0, bcx - dx), min(size - 1, bcx + dx)
+            row_off = py * size * 4
+            rgba[row_off + xl * 4 : row_off + (xr + 1) * 4] = px * (xr - xl + 1)
+
+    # Draw crisp white pixel-grid monogram inside badge
+    scale = 6 if len(mono) == 1 else 5
+    gap = scale
+    total_w = len(mono) * (5 * scale) + (len(mono) - 1) * gap
+    total_h = 7 * scale
+    sx0 = bcx - total_w // 2
+    sy0 = bcy - total_h // 2
+    white_run = bytes([255, 255, 255, 255]) * scale
+    for gi, ch in enumerate(mono):
+        glyph = _GLYPHS_5X7.get(ch, _GLYPHS_5X7["C"])
+        gx_off = sx0 + gi * (5 * scale + gap)
+        for gy, row in enumerate(glyph):
+            for gx, bit in enumerate(row):
+                if bit != "1":
+                    continue
+                px0 = gx_off + gx * scale
+                if px0 < 0 or px0 + scale > size:
+                    continue
+                for py in range(sy0 + gy * scale, sy0 + (gy + 1) * scale):
+                    if 0 <= py < size:
+                        off = (py * size + px0) * 4
+                        rgba[off : off + scale * 4] = white_run
+
+    return _encode_png_rgba(size, size, rgba)
+
+
+def _render_profile_icon_svg(name: str, color: str) -> str:
+    """Crisp scalable SVG icon for Linux Freedesktop .desktop launchers."""
+    _, _, _, hex_c = PROFILE_BADGE_COLORS.get(color, PROFILE_BADGE_COLORS["terracotta"])
+    mono = _profile_badge_monogram(name)
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+        '<rect x="6" y="6" width="116" height="116" rx="28" fill="#14161c" stroke="#2c303c" stroke-width="3"/>'
+        '<polygon points="64,22 98,42 98,82 64,102 30,82 30,42" fill="none" stroke="#e57b48" stroke-width="7"/>'
+        '<circle cx="94" cy="94" r="28" fill="#0f1014"/>'
+        f'<circle cx="94" cy="94" r="23" fill="{hex_c}"/>'
+        f'<text x="94" y="102" text-anchor="middle" fill="#ffffff" font-family="sans-serif" '
+        f'font-size="{26 if len(mono) == 1 else 21}" font-weight="700">{mono}</text>'
+        "</svg>\n"
+    )
+
+
+def default_app_icon_dir(os_name: str) -> Path:
+    home = Path.home()
+    if os_name == "macos":
+        return home / "Applications"
+    if os_name == "windows":
+        appdata = os.environ.get("APPDATA") or str(home / "AppData" / "Roaming")
+        return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg_data) if xdg_data else (home / ".local" / "share")
+    return base / "applications"
+
+
+def app_icon_path_for_profile(name: str, os_name: str, app_dir: Optional[Path] = None) -> Path:
+    base = app_dir if app_dir is not None else default_app_icon_dir(os_name)
+    cap = title_case_hyphenated(name)
+    if os_name == "macos":
+        return base / f"Claude ({cap}).app"
+    if os_name == "windows":
+        return base / f"Claude ({cap}).lnk"
+    return base / f"claudiply-claude-{name}.desktop"
+
+
+def install_profile_app_icon(
+    name: str,
+    os_name: str,
+    desk_dir: Path,
+    desk_cli_dir: Path,
+    bin_dir: Path,
+    color: Optional[str] = None,
+    app_dir: Optional[Path] = None,
+) -> Path:
+    """Create a native OS clickable app icon / shortcut for a secondary Claude Desktop profile."""
+    eff_color = color if (color in PROFILE_BADGE_COLORS) else profile_badge_color(name, desk_dir)
+    save_profile_badge_color(desk_dir, eff_color)
+    target = app_icon_path_for_profile(name, os_name, app_dir=app_dir)
+    cap = title_case_hyphenated(name)
+    disp_name = f"Claude ({cap})"
+    use_host = os_name == "macos" and sys.platform == "darwin" and app_dir is None
+
+    if os_name == "macos":
+        contents = target / "Contents"
+        macos_dir = contents / "MacOS"
+        res_dir = contents / "Resources"
+        macos_dir.mkdir(parents=True, exist_ok=True)
+        res_dir.mkdir(parents=True, exist_ok=True)
+        plist = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>\n'
+            f"  <key>CFBundleName</key><string>{disp_name}</string>\n"
+            f"  <key>CFBundleDisplayName</key><string>{disp_name}</string>\n"
+            f"  <key>CFBundleIdentifier</key><string>net.claudiply.claude.{name}</string>\n"
+            "  <key>CFBundleVersion</key><string>1.0</string>\n"
+            "  <key>CFBundlePackageType</key><string>APPL</string>\n"
+            "  <key>CFBundleExecutable</key><string>launch</string>\n"
+            "  <key>CFBundleIconFile</key><string>AppIcon</string>\n"
+            "  <key>LSUIElement</key><true/>\n"
+            "</dict></plist>\n"
+        )
+        (contents / "Info.plist").write_text(plist, encoding="utf-8")
+        launch_sh = macos_dir / "launch"
+        launch_sh.write_text(
+            "#!/bin/zsh\n"
+            f'mkdir -p "{desk_dir}"\n'
+            'exec open -n -a "Claude" \\\n'
+            f'  --env "CLAUDE_CONFIG_DIR={desk_cli_dir}" \\\n'
+            f'  --args "--user-data-dir={desk_dir}"\n',
+            encoding="utf-8",
+        )
+        launch_sh.chmod(0o755)
+        png_bytes = _render_profile_icon_png(name, eff_color, use_host_claude=use_host)
+        (res_dir / "AppIcon.icns").write_bytes(_pack_icns_png(png_bytes))
+        try:
+            os.utime(target, None)
+        except OSError:
+            pass
+        return target
+
+    if os_name == "linux":
+        target.parent.mkdir(parents=True, exist_ok=True)
+        icons_dir = target.parent.parent / "icons" / "hicolor" / "scalable" / "apps"
+        icons_dir.mkdir(parents=True, exist_ok=True)
+        svg_path = icons_dir / f"claudiply-claude-{name}.svg"
+        svg_path.write_text(_render_profile_icon_svg(name, eff_color), encoding="utf-8")
+        desk_script = bin_dir / f"claude-desk-{name}"
+        exec_line = str(desk_script) if desk_script.is_file() else f'env CLAUDE_CONFIG_DIR="{desk_cli_dir}" claude-desktop "--user-data-dir={desk_dir}"'
+        entry = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Version=1.0\n"
+            f"Name={disp_name}\n"
+            f"Comment=Launch Claude Desktop ({name} profile)\n"
+            f"Exec={exec_line}\n"
+            f"Icon={svg_path}\n"
+            "Terminal=false\n"
+            "Categories=Development;Utility;\n"
+            "StartupNotify=true\n"
+        )
+        target.write_text(entry, encoding="utf-8")
+        try:
+            target.chmod(0o755)
+        except OSError:
+            pass
+        return target
+
+    # Windows: write PNG-in-ICO into desk_dir and create Start Menu .lnk via PowerShell COM
+    desk_dir.mkdir(parents=True, exist_ok=True)
+    ico_path = desk_dir / "claudiply-icon.ico"
+    ico_path.write_bytes(_pack_ico_png(_render_profile_icon_png(name, eff_color, use_host_claude=False)))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    cmd_launcher = bin_dir / f"claude-desk-{name}.cmd"
+    if os.name == "nt" and shutil.which("powershell"):
+        ps = (
+            '$ws = New-Object -ComObject WScript.Shell; '
+            f'$sc = $ws.CreateShortcut("{target}"); '
+            f'$sc.TargetPath = "{cmd_launcher}"; '
+            f'$sc.IconLocation = "{ico_path},0"; '
+            '$sc.WindowStyle = 7; '
+            f'$sc.Description = "Launch Claude Desktop ({name} profile)"; '
+            '$sc.Save()'
+        )
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], check=False)
+    else:
+        # Cross-OS dry/test fallback marker when targeting --os windows on non-Windows host
+        target.write_text(f"Target={cmd_launcher}\nIcon={ico_path}\n", encoding="utf-8")
+    return target
+
+
+def remove_profile_app_icon(name: str, os_name: str, app_dir: Optional[Path] = None) -> Optional[Path]:
+    p = app_icon_path_for_profile(name, os_name, app_dir=app_dir)
+    if not p.exists() and not p.is_symlink():
+        return None
+    if p.is_dir() and not p.is_symlink():
+        shutil.rmtree(p)
+    else:
+        p.unlink()
+    if os_name == "linux":
+        svg = p.parent.parent / "icons" / "hicolor" / "scalable" / "apps" / f"claudiply-claude-{name}.svg"
+        if svg.is_file():
+            try:
+                svg.unlink()
+            except OSError:
+                pass
+    return p
+
+
+def launch_profile_desktop(
+    handle: ProfileHandle,
+    os_name: Optional[str] = None,
+    desk_root: Optional[Path] = None,
+) -> str:
+    """Launch Claude Desktop for a given profile directly (works without PATH wrappers)."""
+    eff_os = os_name or detect_os_name()
+    desk_dir = handle.desk.desk_dir if handle.desk else desk_dir_for_name(eff_os, handle.name, desk_root)
+    desk_cli_dir = _resolve_desktop_config_dir(handle.cli_dir)
+    desk_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    if eff_os == "macos":
+        if handle.name == "default" and desk_dir == desk_dir_for_name("macos", "default", None):
+            argv = ["open", "-a", "Claude"]
+        else:
+            argv = [
+                "open", "-n", "-a", "Claude",
+                "--env", f"CLAUDE_CONFIG_DIR={desk_cli_dir}",
+                "--args", f"--user-data-dir={desk_dir}",
+            ]
+        subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return " ".join(shlex.quote(a) for a in argv)
+
+    if eff_os == "linux":
+        cand_bins = [
+            os.environ.get("CLAUDE_DESKTOP_BIN") or "",
+            shutil.which("claude-desktop") or "",
+            "/opt/Claude/claude-desktop",
+            "/usr/bin/claude-desktop",
+        ]
+        bin_path = next((b for b in cand_bins if b and Path(b).is_file()), "")
+        if not bin_path:
+            raise SystemExit("error: claude-desktop executable not found (set CLAUDE_DESKTOP_BIN).")
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(desk_cli_dir)}
+        subprocess.Popen(
+            [bin_path, f"--user-data-dir={desk_dir}"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return f'CLAUDE_CONFIG_DIR="{desk_cli_dir}" {bin_path} "--user-data-dir={desk_dir}"'
+
+    # Windows
+    local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    win_cands = [
+        os.environ.get("CLAUDE_DESKTOP_BIN") or "",
+        str(Path(local_app) / "AnthropicClaude" / "claude.exe"),
+        str(Path(local_app) / "Programs" / "Claude" / "Claude.exe"),
+        str(Path(local_app) / "Programs" / "claude-desktop" / "Claude.exe"),
+    ]
+    bin_path = next((b for b in win_cands if b and Path(b).is_file()), "")
+    if not bin_path:
+        raise SystemExit("error: Claude Desktop executable not found (set CLAUDE_DESKTOP_BIN).")
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(desk_cli_dir)}
+    subprocess.Popen([bin_path, f"--user-data-dir={desk_dir}"], env=env)
+    return f'"{bin_path}" "--user-data-dir={desk_dir}"'
+
+
+def cmd_export(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Export a Claude Desktop or CLI session to Codex CLI, Antigravity (agy), or Markdown."""
+    interop = _import_sibling_module("interop")
+    all_profiles = discover_all_profiles(profiles)
+    if not all_profiles:
+        raise SystemExit("error: no Claude profiles found.")
+    from_h = resolve_any_profile(args.from_profile, profiles, all_profiles) if args.from_profile else None
+    target_harness = interop._normalize_harness(args.to_harness)
+
+    picked_jsonl: Optional[Path] = None
+    picked_title = ""
+    picked_cwd = ""
+    picked_prof = ""
+
+    if not args.cli:
+        if from_h is not None:
+            search_desk = [from_h.desk] if from_h.desk else []
+        else:
+            search_desk = [p for p in profiles if p.account_uuid]
+        dpool: List[DeskSession] = []
+        for dp in search_desk:
+            dpool.extend(load_sessions(dp, include_archived=True))
+        dm = match_sessions(dpool, args.session)
+        if len(dm) == 1:
+            ds = dm[0]
+            tr = find_cli_transcript(ds.profile.projects_dir, ds.cli_session_id) if ds.cli_session_id else None
+            if not tr:
+                raise SystemExit(f"error: Desktop session '{ds.title}' has no local CLI transcript to export.")
+            picked_jsonl = tr[1]
+            picked_title = ds.title
+            picked_cwd = ds.cwd
+            picked_prof = ds.profile.name
+        elif len(dm) > 1:
+            raise SystemExit(f"error: '{args.session}' matched {len(dm)} Desktop sessions; pass a more specific ID or --from.")
+
+    if picked_jsonl is None:
+        cpool = discover_cli_sessions(profiles, profile_filter=from_h, quick=True)
+        cm = match_cli_sessions(cpool, args.session)
+        if not cm:
+            raise SystemExit(f"error: no Desktop or CLI session matched '{args.session}'.")
+        if len(cm) > 1:
+            raise SystemExit(f"error: '{args.session}' matched {len(cm)} CLI sessions; pass a more specific ID or --from.")
+        cs = cm[0]
+        picked_jsonl = cs.jsonl_path
+        picked_title = cs.title
+        picked_cwd = cs.cwd
+        picked_prof = cs.profile_name
+
+    canon = interop.read_claude_session(
+        picked_jsonl,
+        title_override=picked_title,
+        cwd_override=picked_cwd,
+        max_turns=args.max_turns,
+    )
+    include_tools = not bool(args.no_tools)
+    out_path = Path(os.path.expanduser(str(args.out))) if args.out else None
+    codex_home = Path(os.path.expanduser(str(args.codex_home))) if args.codex_home else None
+
+    if args.dry_run:
+        plan_info = {
+            "action": "export",
+            "sourceProfile": picked_prof,
+            "sourceSessionId": canon.source_id,
+            "targetHarness": target_harness,
+            "title": canon.title,
+            "cwd": canon.cwd,
+            "turns": len(canon.turns),
+        }
+        if args.json:
+            print(json.dumps(plan_info, indent=2))
+        else:
+            print(f"\n{ST.bold(f'Plan: EXPORT Claude -> {target_harness.upper()}')}")
+            print(f"  Session : {ST.bold(canon.title)} ({canon.source_id[:8]})")
+            print(f"  CWD     : {short_path(canon.cwd) if canon.cwd else '(unspecified)'}")
+            print(f"  Turns   : {len(canon.turns)} turn(s)")
+            print(f"\n{ST.dim('[dry-run] No files written.')}")
+        return 0
+
+    if target_harness == "codex":
+        dst, csid, rcmd = interop.write_codex_session(
+            canon, codex_home=codex_home, out_path=out_path, include_tools=include_tools
+        )
+        res_data = {"harness": "codex", "sessionId": csid, "path": str(dst), "turns": len(canon.turns), "resumeCommand": rcmd}
+        if args.json:
+            print(json.dumps(res_data, indent=2))
+        else:
+            print(f"\n{ST.green(f'Exported to Codex CLI: {short_path(str(dst))}')}")
+            print(f"  Turns  : {len(canon.turns)}")
+            print(f"  Resume : {ST.cyan(rcmd)}")
+        return 0
+
+    if target_harness == "agy":
+        res = interop.write_agy_handoff(
+            canon, out_path=out_path, push_live=bool(args.live), include_tools=include_tools
+        )
+        res_data = {
+            "harness": "agy",
+            "path": str(res["path"]),
+            "turns": len(canon.turns),
+            "conversationId": res["conversationId"],
+            "note": res["liveNote"],
+        }
+        if args.json:
+            print(json.dumps(res_data, indent=2))
+        else:
+            agy_out = short_path(str(res["path"]))
+            print(f"\n{ST.green(f'Exported Antigravity handoff: {agy_out}')}")
+            print(f"  Turns  : {len(canon.turns)}")
+            if res["liveNote"]:
+                print(f"  Live   : {ST.cyan(res['liveNote'])}")
+        return 0
+
+    # markdown
+    md = interop.render_markdown_handoff(canon, include_tools=include_tools)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(md, encoding="utf-8")
+        if args.json:
+            print(json.dumps({"harness": "markdown", "path": str(out_path), "turns": len(canon.turns)}, indent=2))
+        else:
+            print(f"\n{ST.green(f'Exported Markdown handoff: {short_path(str(out_path))}')}")
+    else:
+        if args.json:
+            print(json.dumps({"harness": "markdown", "turns": len(canon.turns), "markdown": md}, indent=2))
+        else:
+            print(md)
+    return 0
+
+
+def cmd_import_external(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Discover or import Codex CLI or Antigravity (agy) sessions into a Claude profile."""
+    interop = _import_sibling_module("interop")
+    harness = interop._normalize_harness(args.from_harness)
+    if harness not in ("codex", "agy"):
+        raise SystemExit("error: --from must be 'codex' or 'agy'.")
+    codex_home = Path(os.path.expanduser(str(args.codex_home))) if args.codex_home else None
+    agy_root = Path(os.path.expanduser(str(args.agy_dir))) if args.agy_dir else None
+
+    if args.list_only or not args.session:
+        items = interop.discover_external_sessions(harness, codex_home=codex_home, agy_root=agy_root, limit=args.limit)
+        if args.json:
+            print(json.dumps([
+                {
+                    "harness": it.harness, "sessionId": it.session_id, "shortId": it.short_id,
+                    "path": str(it.path), "title": it.title, "cwd": it.cwd, "repo": it.repo,
+                    "gitBranch": it.git_branch, "model": it.model, "age": it.age, "size": it.size_label,
+                }
+                for it in items
+            ], indent=2))
+            return 0
+        print(f"{ST.bold(f'{harness.upper()} sessions')} {ST.dim(f'({len(items)} found)')}\n")
+        if not items:
+            print(ST.dim("  (no sessions discovered)"))
+            return 0
+        for idx, it in enumerate(items, 1):
+            print(f"  {ST.bold(f'{idx:>2}')}. {ST.cyan(it.short_id)}  {trunc(it.title, 48):<48}  {ST.dim(it.repo)}  {it.age}")
+        return 0
+
+    all_profiles = discover_all_profiles(profiles)
+    if not all_profiles:
+        raise SystemExit("error: no Claude profiles found.")
+    target = resolve_any_profile(args.to_profile or "default", profiles, all_profiles)
+
+    # Resolve source path: explicit file path OR fuzzy match against discovered sessions
+    cand_file = Path(os.path.expanduser(args.session))
+    if cand_file.is_file():
+        src_path = cand_file
+    else:
+        items = interop.discover_external_sessions(harness, codex_home=codex_home, agy_root=agy_root, limit=200)
+        q = args.session.strip().lower()
+        matches = [
+            it for it in items
+            if it.session_id.lower() == q or it.session_id.lower().startswith(q) or q in it.title.lower() or q in it.repo.lower()
+        ]
+        if not matches:
+            raise SystemExit(f"error: no {harness} session matched '{args.session}'. Run 'claudiply import --from {harness} --list'.")
+        if len(matches) > 1:
+            exact = [m for m in matches if m.session_id.lower().startswith(q)]
+            if len(exact) == 1:
+                matches = exact
+            else:
+                raise SystemExit(f"error: '{args.session}' matched {len(matches)} {harness} sessions; pass a more specific ID prefix.")
+        src_path = matches[0].path
+
+    canon = interop.read_codex_session(src_path, max_turns=args.max_turns) if harness == "codex" else interop.read_agy_session(src_path, max_turns=args.max_turns)
+    eff_cwd = str(Path(os.path.abspath(os.path.expanduser(args.cwd)))) if args.cwd else (canon.cwd or os.getcwd())
+    eff_title = args.title or canon.title
+    to_desktop = (not args.to_cli) and bool(target.desk and target.desk.sessions_dir)
+    include_tools = not bool(args.no_tools)
+
+    if args.dry_run:
+        info = {
+            "action": "import",
+            "sourceHarness": harness,
+            "sourceId": canon.source_id,
+            "targetProfile": target.name,
+            "toDesktop": to_desktop,
+            "title": eff_title,
+            "cwd": eff_cwd,
+            "turns": len(canon.turns),
+        }
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"\n{ST.bold(f'Plan: IMPORT {harness.upper()} -> Claude ({target.name})')}")
+            print(f"  Title   : {ST.bold(eff_title)}")
+            print(f"  CWD     : {short_path(eff_cwd)}")
+            print(f"  Turns   : {len(canon.turns)} turn(s)")
+            print(f"  Target  : {'CLI + Desktop sidebar' if to_desktop else 'CLI transcript only'}")
+            print(f"\n{ST.dim('[dry-run] No files written.')}")
+        return 0
+
+    res = interop.write_claude_session(
+        canon,
+        target,
+        to_desktop=to_desktop,
+        cwd_override=eff_cwd,
+        title_override=eff_title,
+        include_tools=include_tools,
+    )
+    if args.json:
+        print(json.dumps({
+            "cliSessionId": res["cliSessionId"],
+            "deskSessionId": res["deskSessionId"],
+            "jsonlPath": str(res["jsonlPath"]),
+            "deskJsonPath": str(res["deskJsonPath"]) if res["deskJsonPath"] else None,
+            "title": res["title"],
+            "cwd": res["cwd"],
+            "turns": res["turns"],
+            "resumeCommand": res["resumeCommand"],
+        }, indent=2))
+    else:
+        print(f"\n{ST.green(f'Imported {harness.upper()} session into Claude ({target.name})!')}")
+        print(f"  Title   : {ST.bold(res['title'])} ({res['turns']} turns)")
+        print(f"  CLI     : {short_path(str(res['jsonlPath']))}")
+        if res["deskJsonPath"]:
+            print(f"  Desktop : {short_path(str(res['deskJsonPath']))}")
+        print(f"  Resume  : {ST.cyan(res['resumeCommand'])}")
+    return 0
+
+
+def cmd_install_icon(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Install or update a clickable native OS App Icon / Shortcut for a secondary Desktop profile."""
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    os_name = args.os_override or detect_os_name()
+    bin_dir = Path(os.path.expanduser(str(args.bin_dir))) if args.bin_dir else default_bin_dir(os_name)
+    all_p = discover_all_profiles(profiles)
+    eligible = [h for h in all_p if h.name != "default"]
+    if not eligible:
+        raise SystemExit("error: create a secondary profile first ('default' already uses the standard Claude app icon).")
+
+    if args.profile:
+        target = resolve_any_profile(args.profile, profiles, all_p)
+        if target.name == "default":
+            raise SystemExit("error: 'default' already uses the built-in Claude Desktop app icon.")
+    elif is_tty:
+        target = prompt_any_profile("Install native OS App Icon for which profile?", eligible)
+    else:
+        raise SystemExit("error: specify <profile> name.")
+
+    desk_dir = target.desk.desk_dir if target.desk else desk_dir_for_name(os_name, target.name, args.desk_root)
+    desk_cli_dir = _resolve_desktop_config_dir(target.cli_dir)
+    app_dir = Path(os.path.expanduser(str(args.app_dir))) if getattr(args, "app_dir", None) else None
+    eff_color = getattr(args, "color", None) or profile_badge_color(target.name, desk_dir)
+    dst = app_icon_path_for_profile(target.name, os_name, app_dir=app_dir)
+
+    print(f"\n{ST.bold(f'Plan: INSTALL APP ICON ({target.name}) [{os_name}]')}")
+    print(f"  App icon    : {short_path(str(dst))}")
+    print(f"  Badge color : {eff_color} ({_profile_badge_monogram(target.name)})")
+    print(f"  Desktop dir : {short_path(str(desk_dir))}")
+    print(f"  Config env  : CLAUDE_CONFIG_DIR={short_path(str(desk_cli_dir))}")
+
+    if args.dry_run:
+        print(f"\n{ST.dim('[dry-run] No files written.')}")
+        return 0
+    if not args.yes and is_tty and not confirm(f"Install app icon at {short_path(str(dst))}?"):
+        print("Cancelled.")
+        return 0
+
+    created = install_profile_app_icon(
+        target.name, os_name, desk_dir, desk_cli_dir, bin_dir, color=eff_color, app_dir=app_dir
+    )
+    print(f"\n{ST.green(f'Installed app icon: {short_path(str(created))}')}")
+    if os_name == "macos":
+        print(ST.dim("  Tip: drag it into your Dock or launch via Spotlight!"))
+    return 0
+
+
+def cmd_open(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Launch Claude Desktop for any profile without needing launcher scripts on PATH."""
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    os_name = detect_os_name()
+    all_p = discover_all_profiles(profiles)
+    if not all_p:
+        raise SystemExit("error: no Claude profiles found.")
+    if args.profile:
+        target = resolve_any_profile(args.profile, profiles, all_p)
+    elif is_tty:
+        target = prompt_any_profile("Which Claude Desktop profile do you want to open?", all_p)
+    else:
+        raise SystemExit("error: specify <profile> (e.g. claudiply open work2).")
+
+    desk_dir = target.desk.desk_dir if target.desk else desk_dir_for_name(os_name, target.name, args.desk_root)
+    desk_cli_dir = _resolve_desktop_config_dir(target.cli_dir)
+    print(f"{ST.bold(f'Opening Claude Desktop ({target.name})')}")
+    print(f"  Desktop dir : {short_path(str(desk_dir))}")
+    print(f"  Config env  : CLAUDE_CONFIG_DIR={short_path(str(desk_cli_dir))}")
+    if args.dry_run:
+        print(ST.dim("[dry-run] Would launch Claude Desktop."))
+        return 0
+    cmd_s = launch_profile_desktop(target, os_name=os_name, desk_root=args.desk_root)
+    print(ST.green(f"Launched: {cmd_s}"))
+    return 0
+
+
+def cmd_run(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
+    """Run Claude Code CLI directly under a profile's CLAUDE_CONFIG_DIR (works without PATH wrappers)."""
+    all_p = discover_all_profiles(profiles)
+    if not all_p:
+        raise SystemExit("error: no Claude profiles found.")
+    target = resolve_any_profile(args.profile, profiles, all_p)
+    extra = list(getattr(args, "claude_args", None) or [])
+    dry_run = bool(getattr(args, "dry_run", False))
+    # Support `claudiply run <profile> --dry-run -- <claude args>` even when REMAINDER captures --dry-run
+    cleaned: List[str] = []
+    seen_sep = False
+    for tok in extra:
+        if not seen_sep and tok == "--":
+            seen_sep = True
+            continue
+        if not seen_sep and tok in ("-n", "--dry-run"):
+            dry_run = True
+            continue
+        cleaned.append(tok)
+    argv = ["claude", *cleaned]
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(target.cli_dir)}
+    if dry_run:
+        print(f"CLAUDE_CONFIG_DIR={short_path(str(target.cli_dir))} {' '.join(shlex.quote(a) for a in argv)}")
+        return 0
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        raise SystemExit("error: 'claude' executable not found on PATH.")
+    return exec_replace(claude_bin, argv, env, os.getcwd())
+
+
 def cmd_new_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -> int:
     is_tty = sys.stdin.isatty() and sys.stdout.isatty()
     os_name = args.os_override or detect_os_name()
@@ -5520,6 +6345,11 @@ def cmd_new_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -
             else:
                 desk_cfg_status = "seed"
 
+    want_app_icon = with_desk and not bool(getattr(args, "no_app_icon", False))
+    app_dir_opt = Path(os.path.expanduser(str(args.app_dir))) if getattr(args, "app_dir", None) else None
+    badge_col = getattr(args, "color", None) or profile_badge_color(new_suffix)
+    app_icon_dst = app_icon_path_for_profile(new_suffix, os_name, app_dir=app_dir_opt) if want_app_icon else None
+
     # 5. Print clear pre-flight plan
     mode_label = "STANDALONE" if standalone else f"MAPPED onto {base_suffix}"
     print(f"\n{ST.bold(f'Plan: NEW PROFILE ({new_suffix}) — {mode_label} [{os_name}]')}")
@@ -5542,6 +6372,8 @@ def cmd_new_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -
             print(f"    {ST.cyan('seed ')} claude_desktop_config.json <- {short_path(str(src_desk_cfg))}")
         elif desk_cfg_status == "skip":
             print(f"    {ST.dim('skip  claude_desktop_config.json (already exists)')}")
+        if app_icon_dst is not None:
+            print(f"  App icon    : {ST.cyan('create   ')} {short_path(str(app_icon_dst))} {ST.dim(f'(badge: {badge_col})')}")
 
     if launchers:
         print("  Launchers   :")
@@ -5568,6 +6400,7 @@ def cmd_new_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -
 
     if with_desk:
         new_desk_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        save_profile_badge_color(new_desk_dir, badge_col)
         if desk_cfg_status == "seed" and src_desk_cfg is not None:
             shutil.copy2(src_desk_cfg, dst_desk_cfg)
             try:
@@ -5586,10 +6419,18 @@ def cmd_new_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -
             except OSError:
                 pass
 
+    created_icon: Optional[Path] = None
+    if want_app_icon:
+        created_icon = install_profile_app_icon(
+            new_suffix, os_name, new_desk_dir, desk_cli_dir, bin_dir, color=badge_col, app_dir=app_dir_opt
+        )
+
     print(f"\n{ST.green(f'Done! Profile {new_suffix!r} is ready.')}")
-    print(f"  CLI     : {ST.cyan(f'claude-{new_suffix}')}")
+    print(f"  CLI     : {ST.cyan(f'claude-{new_suffix}')}  {ST.dim(f'(or: claudiply run {new_suffix})')}")
     if with_desk:
-        print(f"  Desktop : {ST.cyan(f'claude-desk-{new_suffix}')}  {ST.dim('(quit other Claude Desktop windows during first sign-in)')}")
+        print(f"  Desktop : {ST.cyan(f'claude-desk-{new_suffix}')}  {ST.dim(f'(or: claudiply open {new_suffix})')}")
+        if created_icon is not None:
+            print(f"  App Icon: {ST.cyan(short_path(str(created_icon)))}  {ST.dim('(drag to Dock or launch via Spotlight / Start Menu)')}")
         if not standalone and desk_seed_name:
             print(
                 f"  Sync    : {ST.dim(f'After signing into Desktop once, run: claudiply sync {desk_seed_name} {new_suffix}')}"
@@ -5598,6 +6439,7 @@ def cmd_new_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]) -
     path_entries = os.environ.get("PATH", "").split(os.pathsep)
     if launchers and str(bin_dir) not in path_entries:
         print(ST.yellow(f"\n  Note: {short_path(str(bin_dir))} is not currently on your PATH."))
+        print(ST.dim(f"  Works immediately via: claudiply open {new_suffix}  |  claudiply run {new_suffix}"))
     return 0
 
 
@@ -5714,8 +6556,11 @@ def cmd_remove_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]
     remove_cli_dir = (not args.desk_only) and (not args.keep_data) and (target_cli_dir.exists() or target_cli_dir.is_symlink())
     remove_desk_dir = (not args.cli_only) and (not args.keep_data) and (target_desk_dir.exists() or target_desk_dir.is_symlink())
     launchers = _find_profile_launchers(target_name, os_name, bin_dir, args.cli_only, args.desk_only)
+    app_dir_opt = Path(os.path.expanduser(str(args.app_dir))) if getattr(args, "app_dir", None) else None
+    app_icon_cand = app_icon_path_for_profile(target_name, os_name, app_dir=app_dir_opt)
+    remove_app_icon = (not args.cli_only) and (app_icon_cand.exists() or app_icon_cand.is_symlink())
 
-    if not remove_cli_dir and not remove_desk_dir and not launchers:
+    if not remove_cli_dir and not remove_desk_dir and not launchers and not remove_app_icon:
         raise SystemExit(f"error: nothing found on disk for profile '{target_name}'.")
 
     running_desk_pids = find_running_desk_pids(target_desk) if (remove_desk_dir and target_desk) else []
@@ -5724,7 +6569,7 @@ def cmd_remove_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]
 
     print(f"\n{ST.bold(f'Plan: REMOVE PROFILE ({target_name})')}")
     if args.keep_data:
-        print(f"  Data        : {ST.green('kept')} (--keep-data; only launcher scripts will be removed)")
+        print(f"  Data        : {ST.green('kept')} (--keep-data; only launcher scripts & app icon will be removed)")
     if remove_cli_dir:
         print(f"  CLI dir     : delete {short_path(str(target_cli_dir))}")
         if cli_links:
@@ -5736,6 +6581,8 @@ def cmd_remove_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]
         print(f"  Desktop dir : delete {short_path(str(target_desk_dir))}")
         if desk_links:
             print(f"    unlink    : {len(desk_links)} linked dir(s) first {ST.green('(shared sessions untouched)')}")
+    if remove_app_icon:
+        print(f"  App icon    : delete {short_path(str(app_icon_cand))}")
     if launchers:
         print("  Launchers   :")
         for lp in launchers:
@@ -5788,6 +6635,9 @@ def cmd_remove_profile(args: argparse.Namespace, profiles: Sequence[DeskProfile]
     for lp in launchers:
         if lp.is_symlink() or lp.exists():
             lp.unlink()
+
+    if remove_app_icon:
+        remove_profile_app_icon(target_name, os_name, app_dir=app_dir_opt)
 
     print(f"\n{ST.green(f'Done! Removed profile {target_name!r}.')}")
     return 0
@@ -9089,6 +9939,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Preview actions without modifying any files",
     )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        default=False,
+        help="Run against a disposable pre-seeded demo sandbox (never touches real ~/.claude)",
+    )
 
     sub = parser.add_subparsers(dest="cmd")
 
@@ -9106,6 +9962,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--no-desk-config", action="store_true", help="Do not copy claude_desktop_config.json from base Desktop profile")
     p_new.add_argument("--bin-dir", type=Path, default=None, help="Override directory for launcher scripts")
     p_new.add_argument("--no-bin", action="store_true", help="Do not create launcher scripts")
+    p_new.add_argument("--color", choices=list(PROFILE_BADGE_COLORS.keys()), default=None, help="Badge color for the profile's OS app icon and UI card")
+    p_new.add_argument("--no-app-icon", action="store_true", help="Do not create a clickable OS app icon / Start Menu shortcut")
+    p_new.add_argument("--app-dir", type=Path, default=None, help="Override directory for OS app icon / shortcut (default: ~/Applications on macOS)")
     p_new.add_argument("--os", dest="os_override", choices=["macos", "linux", "windows"], default=None, help="Override OS detection")
     p_new.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview plan without modifying files")
     p_new.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
@@ -9121,10 +9980,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("--desk-only", action="store_true", help="Only remove Desktop profile directory and Desktop launcher")
     p_rm.add_argument("--keep-data", action="store_true", help="Only remove launcher scripts (keep profile directories)")
     p_rm.add_argument("--bin-dir", type=Path, default=None, help="Override directory for launcher scripts")
+    p_rm.add_argument("--app-dir", type=Path, default=None, help="Override directory for OS app icon / shortcut")
     p_rm.add_argument("--os", dest="os_override", choices=["macos", "linux", "windows"], default=None, help="Override OS detection")
     p_rm.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview plan without modifying files")
     p_rm.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
     p_rm.add_argument("-f", "--force", action="store_true", help="Proceed even if Desktop window is currently open")
+
+    p_ico = sub.add_parser(
+        "install-icon",
+        aliases=["app-icon", "shortcut"],
+        help="Install or update a clickable color-badged OS App Icon / Shortcut for a secondary Claude Desktop profile",
+    )
+    p_ico.add_argument("profile", nargs="?", help="Secondary profile name (e.g. work2, personal)")
+    p_ico.add_argument("--color", choices=list(PROFILE_BADGE_COLORS.keys()), default=None, help="Badge accent color")
+    p_ico.add_argument("--bin-dir", type=Path, default=None, help="Override launcher scripts directory")
+    p_ico.add_argument("--app-dir", type=Path, default=None, help="Override directory for OS app icon / shortcut")
+    p_ico.add_argument("--os", dest="os_override", choices=["macos", "linux", "windows"], default=None, help="Override OS detection")
+    p_ico.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview plan without creating files")
+    p_ico.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+
+    p_open = sub.add_parser(
+        "open",
+        aliases=["launch"],
+        help="Launch Claude Desktop directly for any profile (works even if ~/bin is not on PATH)",
+    )
+    p_open.add_argument("profile", nargs="?", help="Profile name (e.g. default, work2, personal)")
+    p_open.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Print launch command without starting Desktop")
+
+    p_run = sub.add_parser(
+        "run",
+        help="Run Claude Code CLI directly under a profile's CLAUDE_CONFIG_DIR (works without PATH wrappers)",
+    )
+    p_run.add_argument("profile", help="Profile name (e.g. default, work2, sandbox)")
+    p_run.add_argument("claude_args", nargs=argparse.REMAINDER, help="Arguments passed straight through to `claude`")
+    p_run.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Print command without launching")
 
     p_lp = sub.add_parser(
         "link-profile",
@@ -9251,10 +10140,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview linkage update without modifying files")
     p_rep.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
 
-    sub.add_parser(
+    p_tui = sub.add_parser(
         "tui",
         help="Launch the full-screen interactive split-pane TUI (tree navigator, inspector, subtree actions)",
     )
+    p_tui.add_argument("--demo", action="store_true", default=argparse.SUPPRESS, help="Run TUI against a disposable demo sandbox (never touches real ~/.claude)")
 
     p_ui = sub.add_parser(
         "ui",
@@ -9264,6 +10154,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     p_ui.add_argument("--port", type=int, default=0, help="Port to listen on (default: 0 = random free port)")
     p_ui.add_argument("--no-open", action="store_true", help="Do not automatically open the browser")
+    p_ui.add_argument("--demo", action="store_true", default=argparse.SUPPRESS, help="Launch Web Workbench against a disposable demo sandbox (never touches real ~/.claude)")
 
     p_sync = sub.add_parser(
         "sync",
@@ -9382,22 +10273,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--strict", action="store_true", help="Exit non-zero on warnings as well as errors")
     p_doc.add_argument("--json", action="store_true", help="Output JSON")
 
+    p_exp = sub.add_parser(
+        "export",
+        aliases=["handoff"],
+        help="Export a Claude Desktop/CLI session to Codex CLI, Antigravity (agy), or Markdown",
+    )
+    p_exp.add_argument("session", help="Claude session ID prefix or title substring")
+    p_exp.add_argument("--to", dest="to_harness", choices=["codex", "agy", "antigravity", "markdown", "md"], required=True, help="Target harness/format")
+    p_exp.add_argument("--from", dest="from_profile", default=None, help="Filter source Claude profile")
+    p_exp.add_argument("--cli", action="store_true", help="Match Claude Code CLI transcripts directly")
+    p_exp.add_argument("--out", type=Path, default=None, help="Explicit output file path")
+    p_exp.add_argument("--codex-home", type=Path, default=None, help="Override CODEX_HOME directory (default: ~/.codex)")
+    p_exp.add_argument("--live", action="store_true", help="For --to agy: create a live Antigravity conversation when ANTIGRAVITY_LS_ADDRESS is available")
+    p_exp.add_argument("--max-turns", type=int, default=None, help="Limit export to the most recent N turns")
+    p_exp.add_argument("--no-tools", action="store_true", help="Omit compact tool-call summaries")
+    p_exp.add_argument("--json", action="store_true", help="Output JSON")
+    p_exp.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview export without writing files")
+
+    p_imp = sub.add_parser(
+        "import",
+        aliases=["import-external"],
+        help="List or import OpenAI Codex CLI or Antigravity (agy) sessions into Claude Desktop & CLI",
+    )
+    p_imp.add_argument("--from", dest="from_harness", choices=["codex", "agy", "antigravity"], required=True, help="Source harness to import from")
+    p_imp.add_argument("session", nargs="?", help="External session ID prefix, title substring, or path to transcript .jsonl")
+    p_imp.add_argument("to_profile", nargs="?", default="default", help="Target Claude profile (default: default)")
+    p_imp.add_argument("--list", dest="list_only", action="store_true", help="List discovered sessions in the source harness")
+    p_imp.add_argument("--to-cli", action="store_true", help="Import as Claude Code CLI transcript only (skip Desktop sidebar entry)")
+    p_imp.add_argument("--cwd", default=None, help="Override working directory CWD for imported session")
+    p_imp.add_argument("--title", default=None, help="Override display title for imported session")
+    p_imp.add_argument("--codex-home", type=Path, default=None, help="Override CODEX_HOME directory")
+    p_imp.add_argument("--agy-dir", type=Path, default=None, help="Override Antigravity appDataDir")
+    p_imp.add_argument("--max-turns", type=int, default=None, help="Limit import to the most recent N turns")
+    p_imp.add_argument("--no-tools", action="store_true", help="Omit compact tool-call summaries")
+    p_imp.add_argument("--limit", type=int, default=40, help="Maximum sessions shown with --list (default: 40)")
+    p_imp.add_argument("--json", action="store_true", help="Output JSON")
+    p_imp.add_argument("-n", "--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview import without writing files")
+
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    args.dry_run = bool(getattr(args, "dry_run", False))
-    args.desk_root = getattr(args, "desk_root", None)
-
-    overrides: Dict[str, str] = {}
-    for item in args.account:
-        if "=" not in item:
-            raise SystemExit(f"error: --account expects PROFILE=UUID_PREFIX (got '{item}')")
-        k, v = item.split("=", 1)
-        overrides[k.strip().lower()] = v.strip()
-
+def _dispatch_main(parser: argparse.ArgumentParser, args: argparse.Namespace, overrides: Dict[str, str]) -> int:
     profiles = discover_profiles(desk_root=args.desk_root, account_overrides=overrides)
 
     if args.cmd is None:
@@ -9419,6 +10335,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_new_profile(args, profiles)
     if args.cmd in ("remove-profile", "rm-profile", "delete-profile"):
         return cmd_remove_profile(args, profiles)
+    if args.cmd in ("install-icon", "app-icon", "shortcut"):
+        return cmd_install_icon(args, profiles)
+    if args.cmd in ("open", "launch"):
+        return cmd_open(args, profiles)
+    if args.cmd == "run":
+        return cmd_run(args, profiles)
     if args.cmd in ("link-profile", "map-profile", "link-profiles"):
         return cmd_link_profile(args, profiles)
     if args.cmd in ("profiles", "p"):
@@ -9445,9 +10367,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_bridge(args, desk_profiles=profiles)
     if args.cmd in ("doctor", "check"):
         return cmd_doctor(args, profiles)
+    if args.cmd in ("export", "handoff"):
+        return cmd_export(args, profiles)
+    if args.cmd in ("import", "import-external"):
+        return cmd_import_external(args, profiles)
 
     parser.print_help()
     return 1
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.dry_run = bool(getattr(args, "dry_run", False))
+    args.desk_root = getattr(args, "desk_root", None)
+    is_demo = bool(getattr(args, "demo", False))
+
+    overrides: Dict[str, str] = {}
+    for item in args.account:
+        if "=" not in item:
+            raise SystemExit(f"error: --account expects PROFILE=UUID_PREFIX (got '{item}')")
+        k, v = item.split("=", 1)
+        overrides[k.strip().lower()] = v.strip()
+
+    if is_demo:
+        demo_mod = _import_sibling_module("demo")
+        with demo_mod.demo_sandbox_context() as (_, demo_desk_root):
+            args.desk_root = demo_desk_root
+            if not getattr(args, "json", False) and args.cmd not in ("ui", "web", "gui", "tui"):
+                print(ST.yellow("[demo] Using disposable sandbox — your real ~/.claude is untouched."), file=sys.stderr)
+            return _dispatch_main(parser, args, overrides)
+
+    return _dispatch_main(parser, args, overrides)
 
 
 if __name__ == "__main__":

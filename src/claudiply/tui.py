@@ -862,7 +862,8 @@ def _tui_main_loop(stdscr: Any, state: TuiState) -> Optional[Tuple[str, Any]]:
             continue
 
         # --- Top Header & Tab Strip ---
-        hdr_left = f" claudiply v{core.__version__} "
+        demo_tag = "[DEMO] " if os.environ.get("CLAUDIPLY_DEMO") == "1" else ""
+        hdr_left = f" claudiply v{core.__version__} {demo_tag}"
         _safe_addnstr(stdscr, 0, 0, hdr_left, w, curses.A_BOLD | curses.color_pair(pairs["sel"]))
         x = len(hdr_left) + 1
         for ti, (_, tlbl, _) in enumerate(state.tabs):

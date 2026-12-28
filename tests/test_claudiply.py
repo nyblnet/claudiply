@@ -151,12 +151,16 @@ class ClaudiplyTestCase(unittest.TestCase):
             (pkg_dir / "tui.py").read_text(encoding="utf-8"),
             (pkg_dir / "ui_server.py").read_text(encoding="utf-8"),
             (pkg_dir / "ui_app.html").read_text(encoding="utf-8"),
+            (pkg_dir / "demo.py").read_text(encoding="utf-8"),
+            (pkg_dir / "interop.py").read_text(encoding="utf-8"),
             README_PATH.read_text(encoding="utf-8"),
             Path(__file__).read_text(encoding="utf-8"),
             self.run_cli("--help", desk_root=False).stdout,
         ]
         for sub in (
-            "new-profile", "remove-profile", "link-profile", "profiles", "list", "show",
+            "new-profile", "remove-profile", "link-profile", "install-icon", "open", "run",
+            "export", "import",
+            "profiles", "list", "show",
             "move", "copy", "import-cli", "resume", "relocate",
             "tree", "reparent", "tui", "ui",
             "sync", "unshare", "bridge", "doctor",
@@ -1377,6 +1381,24 @@ class ClaudiplyTestCase(unittest.TestCase):
                 self.assertEqual(c_asm_e, 200, f"bridge-assemble execute failed: {d_asm_e}")
                 self.assertTrue(d_asm_e["ok"])
 
+                # Verify Web API install-icon and launch-profile dry-run + execute
+                self.assertIn("pathStatus", st_d2)
+                self.assertIn("badgeColors", st_d2)
+                app_dir = self.tmp / "web_apps"
+                c_ico, d_ico = _req("POST", "/api/execute", {
+                    "action": "install-icon",
+                    "profile": "webprof",
+                    "color": "emerald",
+                    "appDir": str(app_dir),
+                    "binDir": str(self.bin_dir),
+                })
+                self.assertEqual(c_ico, 200, f"install-icon failed: {d_ico}")
+                self.assertTrue(any(app_dir.iterdir()))
+
+                c_lch, d_lch = _req("POST", "/api/plan", {"action": "launch-profile", "profile": "work"})
+                self.assertEqual(c_lch, 200, f"launch-profile plan failed: {d_lch}")
+                self.assertTrue(d_lch["ok"])
+
                 # Unlink back to standalone
                 c_ul, d_ul = _req("POST", "/api/execute", {
                     "action": "link-profile",
@@ -1527,6 +1549,232 @@ class ClaudiplyTestCase(unittest.TestCase):
         self.assertIn("--bg", logged_args)
         self.assertIn(f"--resume {new_id}", logged_args)
         self.assertIn("--remote-control", logged_args)
+
+    def test_app_icons_macos_linux_windows_open_and_run(self) -> None:
+        self._seed_base_cli("default")
+        mac_apps = self.tmp / "mac_apps"
+        lin_apps = self.tmp / "lin_apps" / "applications"
+        win_apps = self.tmp / "win_apps"
+
+        # 1. macOS: new-profile creates valid .app bundle + icns PNG icon + badge metadata
+        self.run_cli(
+            "new-profile", "studio", "default",
+            "--os", "macos", "--color", "violet",
+            "--bin-dir", str(self.bin_dir), "--app-dir", str(mac_apps), "--yes",
+        )
+        app_bundle = mac_apps / "Claude (Studio).app"
+        self.assertTrue((app_bundle / "Contents" / "Info.plist").is_file())
+        self.assertTrue((app_bundle / "Contents" / "MacOS" / "launch").is_file())
+        icns_bytes = (app_bundle / "Contents" / "Resources" / "AppIcon.icns").read_bytes()
+        self.assertTrue(icns_bytes.startswith(b"icns"))
+        self.assertIn(b"ic08", icns_bytes[:20])
+        self.assertIn(b"\x89PNG\r\n\x1a\n", icns_bytes)
+        meta = json.loads((self.desk_root / "Claude-Studio" / ".claudiply-meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["badgeColor"], "violet")
+
+        # 2. install-icon supports updating color + Linux .desktop/SVG + Windows .lnk/.ico
+        self.run_cli(
+            "install-icon", "studio", "--os", "linux", "--color", "emerald",
+            "--bin-dir", str(self.bin_dir), "--app-dir", str(lin_apps), "--yes",
+        )
+        desktop_file = lin_apps / "claudiply-claude-studio.desktop"
+        self.assertTrue(desktop_file.is_file())
+        self.assertIn("Name=Claude (Studio)", desktop_file.read_text(encoding="utf-8"))
+        svg_file = lin_apps.parent / "icons" / "hicolor" / "scalable" / "apps" / "claudiply-claude-studio.svg"
+        self.assertTrue(svg_file.is_file())
+        self.assertIn("#3ecf8e", svg_file.read_text(encoding="utf-8"))
+
+        self.run_cli(
+            "install-icon", "studio", "--os", "windows", "--color", "amber",
+            "--bin-dir", str(self.bin_dir), "--app-dir", str(win_apps), "--yes",
+        )
+        ico_bytes = (self.desk_root / "Claude-Studio" / "claudiply-icon.ico").read_bytes()
+        self.assertTrue(ico_bytes.startswith(b"\x00\x00\x01\x00"))
+        self.assertIn(b"\x89PNG\r\n\x1a\n", ico_bytes)
+
+        # 3. `claudiply open` and `claudiply run` dry-run work without PATH wrappers
+        op = self.run_cli("open", "studio", "--dry-run")
+        self.assertIn("Opening Claude Desktop (studio)", op.stdout)
+        rn = self.run_cli("run", "studio", "--dry-run", "--", "--version")
+        self.assertIn(".claude-studio", rn.stdout)
+        self.assertIn("--version", rn.stdout)
+
+        # 4. remove-profile also cleans up the installed macOS .app bundle
+        self.run_cli(
+            "remove-profile", "studio", "--os", "macos",
+            "--bin-dir", str(self.bin_dir), "--app-dir", str(mac_apps), "--yes",
+        )
+        self.assertFalse(app_bundle.exists())
+
+    def test_demo_sandbox_isolated_seeded_and_cleaned_up(self) -> None:
+        # Run `--demo` against an empty HOME and verify zero files are created in real HOME
+        profs = json.loads(self.run_cli("--demo", "profiles", "--json", desk_root=False).stdout)
+        names = {p["name"] for p in profs}
+        self.assertTrue({"default", "work", "work2", "personal", "sandbox", "staging"}.issubset(names))
+        self.assertFalse((self.tmp / ".claude").exists())
+
+        trees = json.loads(self.run_cli("--demo", "tree", "work", "--peers", "--json", desk_root=False).stdout)
+        self.assertEqual(len(trees), 1)
+        self.assertGreaterEqual(len(trees[0]["nodes"]), 6)
+
+        # Launch `claudiply ui --demo --no-open` in a subprocess, check /api/state demoMode & safe launch, then shutdown
+        import urllib.request
+
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(CLI_PATH), "ui", "--demo", "--no-open", "--port", "0"],
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        url = ""
+        deadline = time.time() + 10.0
+        assert proc.stdout is not None
+        while time.time() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            m = re.search(r"http://127\.0\.0\.1:\d+/\?token=\S+", line)
+            if m:
+                url = m.group(0)
+                break
+        self.assertTrue(url, "claudiply ui --demo did not print a tokenized URL")
+        base_url, tok = url.split("/?token=", 1)
+        try:
+            req = urllib.request.Request(f"{base_url}/api/state", headers={"X-Claudiply-Token": tok})
+            with urllib.request.urlopen(req) as resp:
+                st = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(st["ok"])
+            self.assertTrue(st["demoMode"])
+            self.assertGreaterEqual(len(st["profiles"]), 6)
+            self.assertGreaterEqual(len(st["reconstructableBridges"]), 1)
+
+            # Launch action is safely simulated in demo mode
+            lreq = urllib.request.Request(
+                f"{base_url}/api/execute",
+                data=json.dumps({"action": "launch-profile", "profile": "work"}).encode("utf-8"),
+                method="POST",
+                headers={"X-Claudiply-Token": tok, "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(lreq) as resp:
+                lres = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(lres["ok"])
+            self.assertIn("Demo", lres["message"])
+
+            # Verify /api/external discovers seeded demo Codex & AGY sessions and Web API export/import work
+            for ext_src in ("codex", "agy"):
+                ereq = urllib.request.Request(f"{base_url}/api/external?source={ext_src}", headers={"X-Claudiply-Token": tok})
+                with urllib.request.urlopen(ereq) as resp:
+                    edata = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(edata["ok"])
+                self.assertGreaterEqual(len(edata["sessions"]), 1)
+
+            # Clean shutdown via /api/shutdown
+            sreq = urllib.request.Request(
+                f"{base_url}/api/shutdown",
+                data=b"{}",
+                method="POST",
+                headers={"X-Claudiply-Token": tok, "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(sreq) as resp:
+                self.assertEqual(resp.status, 200)
+            self.assertEqual(proc.wait(timeout=8), 0)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        self.assertFalse((self.tmp / ".claude").exists())
+
+    def test_cross_harness_codex_and_agy_import_export_roundtrip(self) -> None:
+        base_cli = self._seed_base_cli("default")
+        self.run_cli("new-profile", "work", "default", "--no-app-icon", "--bin-dir", str(self.bin_dir), "--yes")
+        acc_w = "11111111-1111-1111-1111-111111111111"
+        org_w = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        work_desk = self._seed_desk_profile("work", acc_w, org_w, "work@example.com", base_cli)
+
+        repo_dir = self.tmp / "interop_repo"
+        repo_dir.mkdir(parents=True)
+        slug = re.sub(r"[^A-Za-z0-9-]", "-", str(repo_dir))
+        d_sid = "local_99000001-1111-1111-1111-111111111111"
+        c_sid = "9900aaaa-1111-1111-1111-111111111111"
+        (work_desk.sdir / f"{d_sid}.json").write_text(json.dumps({
+            "recordKind": "ccd", "sessionId": d_sid, "cliSessionId": c_sid,
+            "title": "JWT Key Rotation", "cwd": str(repo_dir), "lastActivityAt": 1790000000000,
+        }), encoding="utf-8")
+        jf = base_cli / "projects" / slug / f"{c_sid}.jsonl"
+        jf.parent.mkdir(parents=True, exist_ok=True)
+        jf.write_text(
+            "\n".join([
+                json.dumps({"type": "custom-title", "sessionId": c_sid, "customTitle": "JWT Key Rotation"}),
+                json.dumps({"type": "user", "sessionId": c_sid, "cwd": str(repo_dir), "gitBranch": "feat/jwt", "timestamp": "2026-12-28T10:00:00Z", "message": {"role": "user", "content": "Implement zero-downtime JWT key rotation"}}),
+                json.dumps({"type": "assistant", "sessionId": c_sid, "timestamp": "2026-12-28T10:01:00Z", "message": {"model": "claude-opus-4-6", "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "src/jwt.py"}}, {"type": "text", "text": "Added dual-key JWKS verification window in src/jwt.py."}]}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # 1. Export Claude -> Codex CLI rollout
+        codex_home = self.tmp / ".codex"
+        exp_cx = json.loads(
+            self.run_cli("export", "JWT Key Rotation", "--to", "codex", "--codex-home", str(codex_home), "--json").stdout
+        )
+        self.assertEqual(exp_cx["harness"], "codex")
+        self.assertEqual(exp_cx["turns"], 2)
+        self.assertIn("codex resume", exp_cx["resumeCommand"])
+        cx_path = Path(exp_cx["path"])
+        self.assertTrue(cx_path.is_file())
+        cx_text = cx_path.read_text(encoding="utf-8")
+        self.assertIn("Edit(src/jwt.py)", cx_text)
+        self.assertIn("dual-key JWKS verification", cx_text)
+
+        # 2. List & Import Codex CLI -> Claude (`work` Desktop + CLI)
+        cx_list = json.loads(self.run_cli("import", "--from", "codex", "--list", "--codex-home", str(codex_home), "--json").stdout)
+        self.assertEqual(len(cx_list), 1)
+        self.assertEqual(cx_list[0]["sessionId"], exp_cx["sessionId"])
+
+        imp_cx = json.loads(
+            self.run_cli("import", "--from", "codex", exp_cx["sessionId"][:8], "work", "--codex-home", str(codex_home), "--json").stdout
+        )
+        self.assertTrue(Path(imp_cx["jsonlPath"]).is_file())
+        self.assertTrue(Path(imp_cx["deskJsonPath"]).is_file())
+        self.assertEqual(imp_cx["turns"], 2)
+
+        # 3. Export Claude -> Antigravity handoff Markdown
+        agy_out = self.tmp / "handoff-agy.md"
+        exp_agy = json.loads(
+            self.run_cli("export", d_sid, "--from", "work", "--to", "agy", "--out", str(agy_out), "--json").stdout
+        )
+        self.assertEqual(exp_agy["harness"], "agy")
+        self.assertTrue(agy_out.is_file())
+        self.assertIn("Session Handoff: JWT Key Rotation", agy_out.read_text(encoding="utf-8"))
+
+        # 4. List & Import Antigravity (agy) transcript -> Claude (`work` Desktop + CLI)
+        agy_root = self.tmp / ".gemini" / "antigravity"
+        agy_conv = agy_root / "brain" / "abcdef12-3333-4444-5555-666666666666" / ".system_generated" / "logs"
+        agy_conv.mkdir(parents=True, exist_ok=True)
+        (agy_conv / "transcript.jsonl").write_text(
+            "\n".join([
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-28T12:00:00Z", "content": "<USER_REQUEST>\nOptimize cache invalidation\n</USER_REQUEST>"}),
+                json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-28T12:00:09Z", "model": "gemini-3-pro", "tool_calls": [{"name": "edit_file", "args": {"Path": str(repo_dir / "cache.py")}}], "content": "Replaced full-bucket flush with tag-indexed invalidation."}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        agy_list = json.loads(self.run_cli("import", "--from", "agy", "--list", "--agy-dir", str(agy_root), "--json").stdout)
+        self.assertEqual(len(agy_list), 1)
+        self.assertIn("Optimize cache invalidation", agy_list[0]["title"])
+
+        imp_agy = json.loads(
+            self.run_cli("import", "--from", "agy", "abcdef12", "work", "--agy-dir", str(agy_root), "--json").stdout
+        )
+        self.assertEqual(imp_agy["turns"], 2)
+        self.assertTrue(Path(imp_agy["jsonlPath"]).is_file())
+        self.assertTrue(Path(imp_agy["deskJsonPath"]).is_file())
+        imported_txt = Path(imp_agy["jsonlPath"]).read_text(encoding="utf-8")
+        self.assertIn("tag-indexed invalidation", imported_txt)
+        self.assertIn("edit_file(", imported_txt)
 
 
 class Tuple_Desk:
