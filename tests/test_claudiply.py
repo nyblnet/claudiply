@@ -1468,6 +1468,8 @@ class ClaudiplyTestCase(unittest.TestCase):
             "recordKind": "ccd", "sessionId": c_sid, "cliSessionId": c_cli,
             "title": "Rate Limiter Side Task", "cwd": str(repo_dir), "lastActivityAt": 1790000001000,
             "spawnedFrom": {"sessionId": p_sid, "sideSession": True},
+            "bridgeSessionIds": ["session_01DESKBRIDGE"],
+            "startedFromEnvironmentId": "env_01DESK",
         }), encoding="utf-8")
 
         proj_dir = base_cli / "projects" / slug

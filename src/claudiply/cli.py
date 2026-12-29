@@ -8504,7 +8504,7 @@ def discover_reconstructable_bridges(
             if ds.cli_session_id:
                 desk_bridge_by_cli[ds.cli_session_id] = (bsid, env_id, ds.cwd)
             if ds.cwd:
-                desk_bridge_by_slug[slug_for_cwd(ds.cwd)] = (bsid, env_id, ds.cwd)
+                desk_bridge_by_slug[encode_project_slug(ds.cwd)] = (bsid, env_id, ds.cwd)
 
     real_proj_to_profiles: Dict[str, Tuple[Path, List[str]]] = {}
     for pname, cdir in sorted(cli_dirs.items()):
